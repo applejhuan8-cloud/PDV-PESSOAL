@@ -8,8 +8,13 @@ interface CheckoutModalProps {
   subtotal: number;
   discountPercent: number;
   total: number;
+  isSubmitting?: boolean;
   onClose: () => void;
-  onConfirmSale: (paymentMethod: PaymentMethod, amountReceived?: number, change?: number) => void;
+  onConfirmSale: (
+    paymentMethod: PaymentMethod,
+    amountReceived?: number,
+    change?: number
+  ) => Promise<void> | void;
 }
 
 const PAYMENT_OPTIONS: { method: PaymentMethod; icon: string }[] = [
@@ -25,6 +30,7 @@ export function CheckoutModal({
   subtotal,
   discountPercent,
   total,
+  isSubmitting = false,
   onClose,
   onConfirmSale,
 }: CheckoutModalProps) {
@@ -64,16 +70,16 @@ export function CheckoutModal({
     .sort((a, b) => a - b)
     .slice(0, 4);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isCashInsufficient) return;
+    if (isCashInsufficient || isSubmitting) return;
 
     if (paymentMethod === 'Dinheiro') {
       const safeReceived = Math.round(parsedReceived * 100) / 100;
       const safeChange = Math.max(0, Math.round((safeReceived - total) * 100) / 100);
-      onConfirmSale(paymentMethod, safeReceived, safeChange);
+      await onConfirmSale(paymentMethod, safeReceived, safeChange);
     } else {
-      onConfirmSale(paymentMethod);
+      await onConfirmSale(paymentMethod);
     }
   };
 
@@ -261,11 +267,11 @@ export function CheckoutModal({
             </button>
             <button
               type="submit"
-              disabled={isCashInsufficient}
+              disabled={isCashInsufficient || isSubmitting}
               className="px-5 py-2.5 text-sm font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-2"
             >
               <i className="fa-solid fa-check text-xs" aria-hidden="true" />
-              <span>Confirmar Venda</span>
+              <span>{isSubmitting ? 'Confirmando...' : 'Confirmar Venda'}</span>
             </button>
           </div>
         </form>

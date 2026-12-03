@@ -1,15 +1,33 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CashAndFinancialWorkspace } from './components/CashAndFinancialWorkspace';
 import { CheckoutModal } from './components/CheckoutModal';
 import { ConfirmClearModal } from './components/ConfirmClearModal';
+import { DataManagementModal } from './components/DataManagementModal';
+import { ProductHistoryModal } from './components/ProductHistoryModal';
 import { ProductModal } from './components/ProductModal';
+import { ProductsInventoryView } from './components/ProductsInventoryView';
+import { PurchasesWorkspace } from './components/PurchasesWorkspace';
 import { ReceiptPrintView } from './components/ReceiptPrintView';
 import { SalesHistory } from './components/SalesHistory';
+import { StockMovementModal } from './components/StockMovementModal';
 import { ToastContainer } from './components/ToastContainer';
 import {
+  api,
+  ApiClientError,
+  type LegacyImportStatus,
+} from './services/api';
+import {
+  detectLegacyLocalStorage,
+  type LegacyDetectionResult,
+} from './services/legacyMigration';
+import {
   CartItem,
+  InventorySummary,
+  ManualStockMovementType,
   PaymentMethod,
   Product,
   Sale,
+  StockMovement,
   ToastMessage,
   ToastType,
 } from './types';
@@ -21,36 +39,22 @@ import {
   STORAGE_KEYS,
 } from './utils/formatters';
 
-type ActiveTab = 'pos' | 'history';
+type ActiveTab = 'pos' | 'inventory' | 'purchases' | 'cash_finance' | 'history';
 
-function loadInitialProducts(): Product[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.PRODUCTS);
-    if (raw === null) {
-      localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(SEED_PRODUCTS));
-      return SEED_PRODUCTS;
-    }
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed;
-    }
-  } catch {
-    // Fallback to seed products if localStorage data is corrupted
-  }
-  localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(SEED_PRODUCTS));
-  return SEED_PRODUCTS;
-}
-
-function loadInitialSales(): Sale[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.SALES);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
+const EMPTY_SUMMARY: InventorySummary = {
+  totalProducts: 0,
+  activeProducts: 0,
+  inactiveProducts: 0,
+  totalUnitsInStock: 0,
+  knownCostProductsCount: 0,
+  unknownCostProductsCount: 0,
+  estimatedInventoryCostCents: 0,
+  estimatedInventoryCost: 0,
+  estimatedInventorySaleCents: 0,
+  estimatedInventorySale: 0,
+  lowStockCount: 0,
+  outOfStockCount: 0,
+};
 
 function loadInitialDarkMode(): boolean {
   try {
@@ -61,8 +65,13 @@ function loadInitialDarkMode(): boolean {
 }
 
 export default function App() {
-  const [products, setProducts] = useState<Product[]>(loadInitialProducts);
-  const [sales, setSales] = useState<Sale[]>(loadInitialSales);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [inventorySummary, setInventorySummary] = useState<InventorySummary>(EMPTY_SUMMARY);
+  const [stockMovements, setStockMovements] = useState<StockMovement[]>([]);
+  const [sales, setSales] = useState<Sale[]>([]);
+  const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
+  const [overduePayablesCount, setOverduePayablesCount] = useState<number>(0);
+  const [isCashSessionOpen, setIsCashSessionOpen] = useState<boolean>(false);
   const [isDark, setIsDark] = useState<boolean>(loadInitialDarkMode);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('pos');
@@ -73,9 +82,31 @@ export default function App() {
   const [discountInput, setDiscountInput] = useState<string>('0');
 
   const [isProductModalOpen, setIsProductModalOpen] = useState<boolean>(false);
+  const [editingProductForModal, setEditingProductForModal] = useState<Product | null>(null);
+  const [isStockMovementModalOpen, setIsStockMovementModalOpen] = useState<boolean>(false);
+  const [movementModalContext, setMovementModalContext] = useState<{
+    productId: string | null;
+    movementType: ManualStockMovementType;
+    referenceMovement: StockMovement | null;
+  }>({
+    productId: null,
+    movementType: 'entry',
+    referenceMovement: null,
+  });
+  const [historyModalProduct, setHistoryModalProduct] = useState<Product | null>(null);
   const [isCheckoutModalOpen, setIsCheckoutModalOpen] = useState<boolean>(false);
   const [isClearConfirmOpen, setIsClearConfirmOpen] = useState<boolean>(false);
+  const [isDataModalOpen, setIsDataModalOpen] = useState<boolean>(false);
   const [isMobileCartOpen, setIsMobileCartOpen] = useState<boolean>(false);
+  const [isSubmittingSale, setIsSubmittingSale] = useState<boolean>(false);
+  const [checkoutIdempotencyKey, setCheckoutIdempotencyKey] = useState<string>('');
+
+  const [importStatus, setImportStatus] = useState<LegacyImportStatus | null>(null);
+  const [legacyDetection, setLegacyDetection] = useState<LegacyDetectionResult>(() =>
+    detectLegacyLocalStorage()
+  );
+  const [isMigrationBannerDismissed, setIsMigrationBannerDismissed] = useState<boolean>(false);
+  const [isSeedingSamples, setIsSeedingSamples] = useState<boolean>(false);
 
   const [lastCompletedSale, setLastCompletedSale] = useState<Sale | null>(null);
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
@@ -86,30 +117,72 @@ export default function App() {
   // Sync dark mode class on <html>
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
-    try {
-      localStorage.setItem(STORAGE_KEYS.THEME, isDark ? 'dark' : 'light');
-    } catch {
-      // Ignore storage quota errors
-    }
   }, [isDark]);
 
-  // Persist products to localStorage
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(products));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [products]);
+  const refreshInventoryState = useCallback(async () => {
+    const [fetchedProducts, fetchedSummary, fetchedMovements] = await Promise.all([
+      api.fetchProducts({ status: 'all' }),
+      api.fetchInventorySummary(),
+      api.fetchStockMovements({ limit: 300 }),
+    ]);
+    setProducts(fetchedProducts);
+    setInventorySummary(fetchedSummary);
+    setStockMovements(fetchedMovements);
+  }, []);
 
-  // Persist sales to localStorage
-  useEffect(() => {
+  const loadDatabaseState = useCallback(async () => {
     try {
-      localStorage.setItem(STORAGE_KEYS.SALES, JSON.stringify(sales));
-    } catch {
-      // Ignore storage quota errors
+      const [
+        fetchedProducts,
+        fetchedSummary,
+        fetchedMovements,
+        fetchedSales,
+        settings,
+        status,
+        payablesSum,
+        activeCash,
+      ] = await Promise.all([
+        api.fetchProducts({ status: 'all' }),
+        api.fetchInventorySummary(),
+        api.fetchStockMovements({ limit: 300 }),
+        api.fetchSales(),
+        api.fetchSettings(),
+        api.fetchImportStatus(),
+        api.fetchPayablesSummary().catch(() => null),
+        api.fetchActiveCashSession().catch(() => null),
+      ]);
+
+      setProducts(fetchedProducts);
+      setInventorySummary(fetchedSummary);
+      setStockMovements(fetchedMovements);
+      setSales(fetchedSales);
+      setImportStatus(status);
+      if (payablesSum) {
+        setOverduePayablesCount(payablesSum.overdueCount);
+      }
+      setIsCashSessionOpen(Boolean(activeCash));
+      setLegacyDetection(detectLegacyLocalStorage());
+
+      if (settings.theme === 'dark' || settings.theme === 'light') {
+        setIsDark(settings.theme === 'dark');
+      }
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError
+          ? err.message
+          : 'Não foi possível conectar ao servidor local do PDV.';
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        { id: generateId('toast'), type: 'error', message: msg },
+      ]);
+    } finally {
+      setIsLoadingData(false);
     }
-  }, [sales]);
+  }, []);
+
+  useEffect(() => {
+    void loadDatabaseState();
+  }, [loadDatabaseState]);
 
   // Autofocus search bar on load and when switching back to Frente de Caixa
   useEffect(() => {
@@ -159,8 +232,12 @@ export default function App() {
       if (e.key === 'F2') {
         e.preventDefault();
         setIsProductModalOpen(false);
+        setEditingProductForModal(null);
+        setIsStockMovementModalOpen(false);
+        setHistoryModalProduct(null);
         setIsCheckoutModalOpen(false);
         setIsClearConfirmOpen(false);
+        setIsDataModalOpen(false);
         setActiveTab('pos');
         setTimeout(() => {
           searchInputRef.current?.focus();
@@ -171,8 +248,15 @@ export default function App() {
           setIsClearConfirmOpen(false);
         } else if (isCheckoutModalOpen) {
           setIsCheckoutModalOpen(false);
+        } else if (isStockMovementModalOpen) {
+          setIsStockMovementModalOpen(false);
+        } else if (historyModalProduct) {
+          setHistoryModalProduct(null);
         } else if (isProductModalOpen) {
           setIsProductModalOpen(false);
+          setEditingProductForModal(null);
+        } else if (isDataModalOpen) {
+          setIsDataModalOpen(false);
         } else if (isMobileCartOpen) {
           setIsMobileCartOpen(false);
         }
@@ -181,14 +265,27 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isClearConfirmOpen, isCheckoutModalOpen, isProductModalOpen, isMobileCartOpen]);
+  }, [
+    isClearConfirmOpen,
+    isCheckoutModalOpen,
+    isStockMovementModalOpen,
+    historyModalProduct,
+    isProductModalOpen,
+    isDataModalOpen,
+    isMobileCartOpen,
+  ]);
+
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.active !== false),
+    [products]
+  );
 
   const categories = useMemo(() => {
     const unique = Array.from(
-      new Set(products.map((p) => p.category.trim()).filter(Boolean))
+      new Set(activeProducts.map((p) => p.category.trim()).filter(Boolean))
     ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
     return ['Todos', ...unique];
-  }, [products]);
+  }, [activeProducts]);
 
   useEffect(() => {
     if (selectedCategory !== 'Todos' && !categories.includes(selectedCategory)) {
@@ -198,17 +295,18 @@ export default function App() {
 
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return products.filter((product) => {
+    return activeProducts.filter((product) => {
       const matchesCategory =
         selectedCategory === 'Todos' || product.category === selectedCategory;
       if (!matchesCategory) return false;
       if (!q) return true;
       return (
         product.name.toLowerCase().includes(q) ||
-        product.barcode.toLowerCase().includes(q)
+        product.barcode.toLowerCase().includes(q) ||
+        (product.sku ?? '').toLowerCase().includes(q)
       );
     });
-  }, [products, searchQuery, selectedCategory]);
+  }, [activeProducts, searchQuery, selectedCategory]);
 
   const cartQtyMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -220,6 +318,10 @@ export default function App() {
 
   const addProductToCart = useCallback(
     (product: Product) => {
+      if (product.active === false) {
+        addToast('error', `"${product.name}" está inativo e não pode ser vendido.`);
+        return;
+      }
       if (product.stock <= 0) {
         addToast('error', `"${product.name}" está esgotado.`);
         return;
@@ -261,12 +363,15 @@ export default function App() {
     if (!trimmed) return;
 
     e.preventDefault();
-    const exactBarcodeMatch = products.find(
-      (p) => p.barcode.trim() !== '' && p.barcode.trim() === trimmed
+    const trimmedLower = trimmed.toLowerCase();
+    const exactCodeMatch = activeProducts.find(
+      (p) =>
+        (p.barcode.trim() !== '' && p.barcode.trim() === trimmed) ||
+        ((p.sku ?? '').trim() !== '' && (p.sku ?? '').trim().toLowerCase() === trimmedLower)
     );
 
-    if (exactBarcodeMatch) {
-      addProductToCart(exactBarcodeMatch);
+    if (exactCodeMatch) {
+      addProductToCart(exactCodeMatch);
       setSearchQuery('');
       return;
     }
@@ -278,7 +383,7 @@ export default function App() {
     }
 
     if (filteredProducts.length === 0) {
-      addToast('error', `Nenhum produto encontrado para "${trimmed}".`);
+      addToast('error', `Nenhum produto ativo encontrado para "${trimmed}".`);
     }
   };
 
@@ -341,62 +446,198 @@ export default function App() {
     [cart]
   );
 
-  const handleSaveProduct = (savedProduct: Product, isEdit: boolean) => {
-    setProducts((prev) => {
-      if (isEdit) {
-        return prev.map((p) => (p.id === savedProduct.id ? savedProduct : p));
-      }
-      return [savedProduct, ...prev];
-    });
+  const handleSaveProduct = async (
+    savedProduct: Product,
+    isEdit: boolean,
+    meta?: { priceReason?: string }
+  ): Promise<boolean> => {
+    try {
+      const salePriceCents =
+        savedProduct.salePriceCents ?? Math.round(savedProduct.price * 100);
+      const costPriceCents =
+        savedProduct.costPriceCents !== undefined
+          ? savedProduct.costPriceCents
+          : savedProduct.costPrice !== undefined && savedProduct.costPrice !== null
+            ? Math.round(savedProduct.costPrice * 100)
+            : null;
 
-    // Keep cart items synchronized if an edited product is currently in cart
-    if (isEdit) {
-      setCart((prev) =>
-        prev
-          .map((item) => {
-            if (item.productId !== savedProduct.id) return item;
-            const cappedQty = Math.min(item.qty, savedProduct.stock);
-            if (cappedQty <= 0) return null;
-            return {
-              ...item,
-              name: savedProduct.name,
-              unitPrice: savedProduct.price,
-              qty: cappedQty,
-            };
+      const persisted = isEdit
+        ? await api.updateProduct(savedProduct.id, {
+            name: savedProduct.name,
+            barcode: savedProduct.barcode || null,
+            sku: savedProduct.sku || null,
+            description: savedProduct.description || null,
+            category: savedProduct.category,
+            salePriceCents,
+            costPriceCents,
+            stock: savedProduct.stock,
+            minStock: savedProduct.minStock ?? 0,
+            unit: savedProduct.unit || 'un',
+            active: savedProduct.active !== false,
+            priceReason: meta?.priceReason,
           })
-          .filter((item): item is CartItem => item !== null)
+        : await api.createProduct({
+            id: savedProduct.id,
+            name: savedProduct.name,
+            barcode: savedProduct.barcode || null,
+            sku: savedProduct.sku || null,
+            description: savedProduct.description || null,
+            category: savedProduct.category,
+            salePriceCents,
+            costPriceCents,
+            stock: savedProduct.stock,
+            minStock: savedProduct.minStock ?? 0,
+            unit: savedProduct.unit || 'un',
+            active: savedProduct.active !== false,
+            priceReason: meta?.priceReason,
+          });
+
+      await refreshInventoryState();
+
+      if (isEdit) {
+        if (persisted.active === false) {
+          setCart((prev) => prev.filter((item) => item.productId !== persisted.id));
+        } else {
+          setCart((prev) =>
+            prev
+              .map((item) => {
+                if (item.productId !== persisted.id) return item;
+                const cappedQty = Math.min(item.qty, persisted.stock);
+                if (cappedQty <= 0) return null;
+                return {
+                  ...item,
+                  name: persisted.name,
+                  unitPrice: persisted.price,
+                  qty: cappedQty,
+                };
+              })
+              .filter((item): item is CartItem => item !== null)
+          );
+        }
+      }
+
+      addToast(
+        'success',
+        isEdit
+          ? `Produto "${persisted.name}" atualizado.`
+          : `Produto "${persisted.name}" cadastrado.`
       );
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError ? err.message : 'Erro ao salvar produto.';
+      addToast('error', msg);
+      return false;
     }
-
-    addToast(
-      'success',
-      isEdit
-        ? `Produto "${savedProduct.name}" atualizado.`
-        : `Produto "${savedProduct.name}" cadastrado.`
-    );
   };
 
-  const handleDeleteProduct = (productId: string) => {
+  const handleDeleteProduct = async (productId: string): Promise<void> => {
     const target = products.find((p) => p.id === productId);
-    setProducts((prev) => prev.filter((p) => p.id !== productId));
-    setCart((prev) => prev.filter((item) => item.productId !== productId));
-    if (target) {
-      addToast('info', `Produto "${target.name}" removido.`);
+    try {
+      await api.deleteProduct(productId);
+      await refreshInventoryState();
+      setCart((prev) => prev.filter((item) => item.productId !== productId));
+      if (target) {
+        addToast('info', `Produto "${target.name}" inativado.`);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError ? err.message : 'Erro ao remover produto.';
+      addToast('error', msg);
     }
   };
 
-  const handleConfirmSale = (
-    paymentMethod: PaymentMethod,
-    amountReceived?: number,
-    change?: number
-  ) => {
-    if (cart.length === 0) return;
+  const handleToggleProductActive = async (product: Product): Promise<void> => {
+    const nextActive = product.active === false;
+    try {
+      await api.updateProduct(product.id, { active: nextActive });
+      await refreshInventoryState();
+      if (!nextActive) {
+        setCart((prev) => prev.filter((item) => item.productId !== product.id));
+      }
+      addToast(
+        nextActive ? 'success' : 'info',
+        nextActive
+          ? `Produto "${product.name}" reativado para vendas.`
+          : `Produto "${product.name}" inativado.`
+      );
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError ? err.message : 'Erro ao alterar status do produto.';
+      addToast('error', msg);
+    }
+  };
 
-    // Validate stock for every cart line before confirming
+  const handleHardDeleteProduct = async (product: Product): Promise<void> => {
+    try {
+      await api.deleteProduct(product.id, { hard: true });
+      await refreshInventoryState();
+      setCart((prev) => prev.filter((item) => item.productId !== product.id));
+      addToast('info', `Produto "${product.name}" excluído.`);
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError ? err.message : 'Erro ao excluir produto.';
+      addToast('error', msg);
+    }
+  };
+
+  const handleSeedExampleProducts = async () => {
+    if (isSeedingSamples) return;
+    setIsSeedingSamples(true);
+    try {
+      for (const sample of SEED_PRODUCTS) {
+        await api.createProduct({
+          id: sample.id,
+          name: sample.name,
+          barcode: sample.barcode || null,
+          category: sample.category,
+          salePriceCents: Math.round(sample.price * 100),
+          costPriceCents: null,
+          stock: sample.stock,
+          minStock: 0,
+          unit: 'un',
+        });
+      }
+      await loadDatabaseState();
+      addToast('success', 'Produtos iniciais carregados no banco de dados.');
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError
+          ? err.message
+          : 'Erro ao carregar produtos de exemplo.';
+      addToast('error', msg);
+    } finally {
+      setIsSeedingSamples(false);
+    }
+  };
+
+  const handleToggleDarkMode = () => {
+    setIsDark((prev) => {
+      const next = !prev;
+      void api.saveSetting('theme', next ? 'dark' : 'light').catch(() => {});
+      return next;
+    });
+  };
+
+  const openCheckoutModal = () => {
+    setCheckoutIdempotencyKey(generateId('idem'));
+    setIsCheckoutModalOpen(true);
+  };
+
+  const handleConfirmSale = async (
+    paymentMethod: PaymentMethod,
+    amountReceived?: number
+  ) => {
+    if (cart.length === 0 || isSubmittingSale) return;
+
     for (const item of cart) {
       const product = products.find((p) => p.id === item.productId);
       if (!product) {
         addToast('error', `Produto "${item.name}" não encontrado no estoque.`);
+        return;
+      }
+      if (product.active === false) {
+        addToast('error', `Produto "${product.name}" está inativo e não pode ser vendido.`);
         return;
       }
       if (product.stock < item.qty) {
@@ -408,53 +649,52 @@ export default function App() {
       }
     }
 
-    // Deduct stock quantities
-    setProducts((prev) =>
-      prev.map((product) => {
-        const cartItem = cart.find((c) => c.productId === product.id);
-        if (!cartItem) return product;
-        return {
-          ...product,
-          stock: Math.max(0, product.stock - cartItem.qty),
-        };
-      })
-    );
+    setIsSubmittingSale(true);
+    try {
+      const { sale: createdSale } = await api.createSale({
+        items: cart.map((item) => ({
+          productId: item.productId,
+          qty: item.qty,
+        })),
+        discountPercent,
+        paymentMethod,
+        amountReceivedCents:
+          typeof amountReceived === 'number'
+            ? Math.round(amountReceived * 100)
+            : null,
+        idempotencyKey: checkoutIdempotencyKey || generateId('idem'),
+      });
 
-    const newSale: Sale = {
-      id: generateId('venda'),
-      timestamp: new Date().toISOString(),
-      items: cart.map((item) => ({
-        productId: item.productId,
-        name: item.name,
-        qty: item.qty,
-        unitPrice: item.unitPrice,
-      })),
-      paymentMethod,
-      subtotal,
-      discountPercent,
-      total,
-      amountReceived,
-      change,
-    };
+      await refreshInventoryState();
+      setSales((prev) => {
+        const withoutDup = prev.filter((s) => s.id !== createdSale.id);
+        return [createdSale, ...withoutDup];
+      });
+      setLastCompletedSale(createdSale);
+      setReceiptSale(createdSale);
+      setCart([]);
+      setDiscountInput('0');
+      setCheckoutIdempotencyKey('');
+      setIsCheckoutModalOpen(false);
+      setIsMobileCartOpen(false);
 
-    setSales((prev) => [newSale, ...prev]);
-    setLastCompletedSale(newSale);
-    setReceiptSale(newSale);
-    setCart([]);
-    setDiscountInput('0');
-    setIsCheckoutModalOpen(false);
-    setIsMobileCartOpen(false);
+      addToast(
+        'success',
+        `Venda de ${formatBRL(createdSale.total)} confirmada!`,
+        'Imprimir Comprovante',
+        () => handlePrintReceipt(createdSale)
+      );
 
-    addToast(
-      'success',
-      `Venda de ${formatBRL(newSale.total)} confirmada!`,
-      'Imprimir Comprovante',
-      () => handlePrintReceipt(newSale)
-    );
-
-    setTimeout(() => {
-      searchInputRef.current?.focus();
-    }, 60);
+      setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 60);
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError ? err.message : 'Erro ao registrar venda.';
+      addToast('error', msg);
+    } finally {
+      setIsSubmittingSale(false);
+    }
   };
 
   const renderCartContent = () => (
@@ -640,7 +880,7 @@ export default function App() {
         <button
           type="button"
           disabled={cart.length === 0}
-          onClick={() => setIsCheckoutModalOpen(true)}
+          onClick={openCheckoutModal}
           className="w-full py-3 px-4 rounded-xl bg-[#10B981] hover:bg-emerald-600 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-2 whitespace-nowrap"
         >
           <i className="fa-solid fa-check-double text-sm" aria-hidden="true" />
@@ -667,11 +907,11 @@ export default function App() {
             </div>
 
             {/* Zone 2: Navigation Links */}
-            <nav aria-label="Navegação principal" className="flex items-center gap-2 sm:gap-6">
+            <nav aria-label="Navegação principal" className="flex items-center gap-1 sm:gap-5 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setActiveTab('pos')}
-                className={`py-2 px-2.5 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
                   activeTab === 'pos'
                     ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -681,8 +921,66 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => setActiveTab('inventory')}
+                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
+                  activeTab === 'inventory'
+                    ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <span>Produtos e Estoque</span>
+                {inventorySummary.lowStockCount + inventorySummary.outOfStockCount > 0 && (
+                  <span
+                    className="tabular-nums text-[11px] font-semibold text-amber-600 dark:text-amber-400"
+                    title="Produtos com estoque baixo ou esgotado"
+                  >
+                    ({inventorySummary.lowStockCount + inventorySummary.outOfStockCount})
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('purchases')}
+                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
+                  activeTab === 'purchases'
+                    ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <span>Compras e Financeiro</span>
+                {overduePayablesCount > 0 && (
+                  <span
+                    className="tabular-nums text-[11px] font-semibold text-[#EF4444]"
+                    title="Contas a pagar vencidas"
+                  >
+                    ({overduePayablesCount})
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('cash_finance')}
+                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
+                  activeTab === 'cash_finance'
+                    ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <span>Caixa e Relatórios</span>
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    isCashSessionOpen
+                      ? 'bg-[#10B981]'
+                      : 'bg-slate-300 dark:bg-slate-600'
+                  }`}
+                  title={isCashSessionOpen ? 'Caixa aberto' : 'Caixa fechado'}
+                  aria-label={isCashSessionOpen ? 'Caixa aberto' : 'Caixa fechado'}
+                />
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveTab('history')}
-                className={`py-2 px-2.5 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
                   activeTab === 'history'
                     ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -692,11 +990,14 @@ export default function App() {
               </button>
             </nav>
 
-            {/* Zone 3: Primary Action & Theme Toggle */}
-            <div className="flex items-center gap-2.5 shrink-0">
+            {/* Zone 3: Primary Action, Data Management & Theme Toggle */}
+            <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
               <button
                 type="button"
-                onClick={() => setIsProductModalOpen(true)}
+                onClick={() => {
+                  setEditingProductForModal(null);
+                  setIsProductModalOpen(true);
+                }}
                 className="px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-2"
               >
                 <i className="fa-solid fa-box-open text-xs" aria-hidden="true" />
@@ -705,7 +1006,21 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => setIsDark((prev) => !prev)}
+                onClick={() => {
+                  setLegacyDetection(detectLegacyLocalStorage());
+                  setIsDataModalOpen(true);
+                }}
+                aria-label="Banco de dados, migração e backup"
+                title="Migração e Backup"
+                className="px-3 py-2 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-2"
+              >
+                <i className="fa-solid fa-database text-xs" aria-hidden="true" />
+                <span className="hidden md:inline">Backup</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleDarkMode}
                 aria-label={isDark ? 'Ativar modo claro' : 'Ativar modo escuro'}
                 title={isDark ? 'Modo claro' : 'Modo escuro'}
                 className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
@@ -721,6 +1036,47 @@ export default function App() {
 
         {/* Main Workspace */}
         <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 pb-24 lg:pb-6">
+          {/* Legacy LocalStorage Migration Notice */}
+          {!isLoadingData &&
+            !isMigrationBannerDismissed &&
+            importStatus &&
+            !importStatus.completed &&
+            (legacyDetection.hasLegacyData || legacyDetection.corruptedKeys.length > 0) && (
+              <div className="mb-5 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-3">
+                  <i
+                    className={`fa-solid ${
+                      legacyDetection.corruptedKeys.length > 0
+                        ? 'fa-triangle-exclamation text-[#EF4444]'
+                        : 'fa-file-import text-[#10B981]'
+                    } text-sm mt-0.5 sm:mt-0`}
+                    aria-hidden="true"
+                  />
+                  <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300">
+                    {legacyDetection.corruptedKeys.length > 0
+                      ? `Dados antigos inválidos detectados em (${legacyDetection.corruptedKeys.join(', ')}). Os originais foram mantidos intactos.`
+                      : `Dados antigos encontrados no navegador (${legacyDetection.productsCount} produtos e ${legacyDetection.salesCount} vendas). Deseja importar para o banco local?`}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsMigrationBannerDismissed(true)}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                  >
+                    Agora não
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsDataModalOpen(true)}
+                    className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white cursor-pointer whitespace-nowrap"
+                  >
+                    Revisar e Importar
+                  </button>
+                </div>
+              </div>
+            )}
+
           {activeTab === 'pos' ? (
             <div className="flex flex-col lg:flex-row gap-6 items-start">
               {/* Left Column: Search + Categories + Product Grid */}
@@ -738,8 +1094,8 @@ export default function App() {
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     onKeyDown={handleSearchKeyDown}
-                    placeholder="Buscar produto por nome ou código de barras (Enter adiciona · F2 foca)"
-                    aria-label="Buscar produto por nome ou código de barras"
+                    placeholder="Buscar produto por nome, SKU ou código de barras (Enter adiciona · F2 foca)"
+                    aria-label="Buscar produto por nome, SKU ou código de barras"
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pl-11 pr-24 py-3.5 text-sm sm:text-base text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-[#10B981] focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 transition-shadow"
                   />
                   {searchQuery && (
@@ -786,7 +1142,16 @@ export default function App() {
                 </div>
 
                 {/* Product Grid */}
-                {filteredProducts.length === 0 ? (
+                {isLoadingData ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                    {Array.from({ length: 6 }).map((_, idx) => (
+                      <div
+                        key={idx}
+                        className="h-36 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 animate-pulse"
+                      />
+                    ))}
+                  </div>
+                ) : filteredProducts.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 py-16 px-6 text-center">
                     <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-400 mb-3">
                       <i className="fa-solid fa-magnifying-glass text-lg" aria-hidden="true" />
@@ -795,16 +1160,39 @@ export default function App() {
                       Nenhum produto encontrado
                     </h3>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      Tente outro termo de busca ou cadastre um novo produto.
+                      {activeProducts.length === 0
+                        ? 'Cadastre seus produtos ativos ou importe seus dados anteriores.'
+                        : 'Tente outro termo de busca ou cadastre um novo produto.'}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => setIsProductModalOpen(true)}
-                      className="mt-4 px-4 py-2 text-xs font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white transition-colors cursor-pointer inline-flex items-center gap-2"
-                    >
-                      <i className="fa-solid fa-plus" aria-hidden="true" />
-                      <span>Cadastrar Produto</span>
-                    </button>
+                    <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingProductForModal(null);
+                          setIsProductModalOpen(true);
+                        }}
+                        className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white transition-colors cursor-pointer inline-flex items-center gap-2"
+                      >
+                        <i className="fa-solid fa-plus" aria-hidden="true" />
+                        <span>Cadastrar Produto</span>
+                      </button>
+                      {products.length === 0 &&
+                        legacyDetection.corruptedKeys.length === 0 && (
+                          <button
+                            type="button"
+                            disabled={isSeedingSamples}
+                            onClick={handleSeedExampleProducts}
+                            className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer inline-flex items-center gap-2"
+                          >
+                            <i className="fa-solid fa-boxes-stacked" aria-hidden="true" />
+                            <span>
+                              {isSeedingSamples
+                                ? 'Carregando...'
+                                : 'Carregar Produtos de Exemplo'}
+                            </span>
+                          </button>
+                        )}
+                    </div>
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
@@ -828,10 +1216,12 @@ export default function App() {
                             <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                               <span className="truncate">
                                 {product.category}
-                                {product.barcode && (
+                                {(product.sku || product.barcode) && (
                                   <>
                                     <span aria-hidden="true"> · </span>
-                                    <span className="font-mono">{product.barcode}</span>
+                                    <span className="font-mono">
+                                      {product.sku || product.barcode}
+                                    </span>
                                   </>
                                 )}
                               </span>
@@ -856,7 +1246,8 @@ export default function App() {
                                 className={`text-xs tabular-nums mt-0.5 flex items-center gap-1.5 ${
                                   isOutOfStock
                                     ? 'text-[#EF4444] font-semibold'
-                                    : product.stock <= 5
+                                    : product.stockStatus === 'low' ||
+                                        ((product.minStock ?? 0) === 0 && product.stock <= 5)
                                       ? 'text-amber-600 dark:text-amber-400 font-medium'
                                       : 'text-slate-500 dark:text-slate-400'
                                 }`}
@@ -867,7 +1258,10 @@ export default function App() {
                                     <span>Esgotado</span>
                                   </>
                                 ) : (
-                                  <span>Estoque: {product.stock}</span>
+                                  <span>
+                                    Estoque: {product.stock} {product.unit || 'un'}
+                                    {product.stockStatus === 'low' ? ' · Baixo' : ''}
+                                  </span>
                                 )}
                               </p>
                             </div>
@@ -897,6 +1291,44 @@ export default function App() {
                 {renderCartContent()}
               </aside>
             </div>
+          ) : activeTab === 'inventory' ? (
+            <ProductsInventoryView
+              products={products}
+              summary={inventorySummary}
+              movements={stockMovements}
+              isLoading={isLoadingData}
+              onOpenNewProduct={() => {
+                setEditingProductForModal(null);
+                setIsProductModalOpen(true);
+              }}
+              onEditProduct={(prod) => {
+                setEditingProductForModal(prod);
+                setIsProductModalOpen(true);
+              }}
+              onOpenMovementModal={(productId = null, movementType = 'entry', referenceMovement = null) => {
+                setMovementModalContext({
+                  productId: productId ?? null,
+                  movementType,
+                  referenceMovement: referenceMovement ?? null,
+                });
+                setIsStockMovementModalOpen(true);
+              }}
+              onOpenHistoryModal={(prod) => setHistoryModalProduct(prod)}
+              onToggleProductActive={handleToggleProductActive}
+              onHardDeleteProduct={handleHardDeleteProduct}
+            />
+          ) : activeTab === 'purchases' ? (
+            <PurchasesWorkspace
+              products={products}
+              onInventoryChanged={refreshInventoryState}
+              onNotify={(type, msg) => addToast(type, msg)}
+              onOverdueCountChange={setOverduePayablesCount}
+            />
+          ) : activeTab === 'cash_finance' ? (
+            <CashAndFinancialWorkspace
+              onNotify={(type, msg) => addToast(type, msg)}
+              onCashStatusChange={setIsCashSessionOpen}
+            />
           ) : (
             <SalesHistory sales={sales} onPrintReceipt={handlePrintReceipt} />
           )}
@@ -935,7 +1367,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={cart.length === 0}
-                  onClick={() => setIsCheckoutModalOpen(true)}
+                  onClick={openCheckoutModal}
                   className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 disabled:opacity-45 text-white cursor-pointer whitespace-nowrap"
                 >
                   Finalizar
@@ -980,8 +1412,10 @@ export default function App() {
         <ProductModal
           isOpen={isProductModalOpen}
           products={products}
+          initialEditProduct={editingProductForModal}
           onClose={() => {
             setIsProductModalOpen(false);
+            setEditingProductForModal(null);
             if (activeTab === 'pos') {
               setTimeout(() => searchInputRef.current?.focus(), 40);
             }
@@ -991,12 +1425,39 @@ export default function App() {
           onNotify={(type, msg) => addToast(type, msg)}
         />
 
+        <StockMovementModal
+          isOpen={isStockMovementModalOpen}
+          products={products}
+          initialProductId={movementModalContext.productId}
+          initialMovementType={movementModalContext.movementType}
+          referenceMovement={movementModalContext.referenceMovement}
+          onClose={() => setIsStockMovementModalOpen(false)}
+          onSuccess={refreshInventoryState}
+          onNotify={(type, msg) => addToast(type, msg)}
+        />
+
+        <ProductHistoryModal
+          isOpen={Boolean(historyModalProduct)}
+          product={historyModalProduct}
+          onClose={() => setHistoryModalProduct(null)}
+          onCorrectMovement={(mov) => {
+            setHistoryModalProduct(null);
+            setMovementModalContext({
+              productId: mov.productId,
+              movementType: 'correction',
+              referenceMovement: mov,
+            });
+            setIsStockMovementModalOpen(true);
+          }}
+        />
+
         <CheckoutModal
           isOpen={isCheckoutModalOpen}
           items={cart}
           subtotal={subtotal}
           discountPercent={discountPercent}
           total={total}
+          isSubmitting={isSubmittingSale}
           onClose={() => setIsCheckoutModalOpen(false)}
           onConfirmSale={handleConfirmSale}
         />
@@ -1006,6 +1467,15 @@ export default function App() {
           itemCount={totalCartUnits}
           onConfirm={handleConfirmClearCart}
           onCancel={() => setIsClearConfirmOpen(false)}
+        />
+
+        <DataManagementModal
+          isOpen={isDataModalOpen}
+          importStatus={importStatus}
+          legacyDetection={legacyDetection}
+          onClose={() => setIsDataModalOpen(false)}
+          onDataChanged={loadDatabaseState}
+          onNotify={(type, msg) => addToast(type, msg)}
         />
 
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />

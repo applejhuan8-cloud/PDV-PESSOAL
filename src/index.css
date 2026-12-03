@@ -15,8 +15,9 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* 80mm thermal receipt print styles */
-#receipt-print-area {
+/* 80mm thermal receipt & report print styles */
+#receipt-print-area,
+#report-print-area {
   display: none;
 }
 
@@ -24,6 +25,11 @@
   @page {
     size: 80mm auto;
     margin: 0;
+  }
+
+  @page reportPage {
+    size: A4 portrait;
+    margin: 12mm;
   }
 
   html,
@@ -51,4 +57,24 @@
     color: #000000 !important;
     background: #ffffff !important;
   }
+
+  body.print-report-mode {
+    width: 100% !important;
+  }
+
+  body.print-report-mode #receipt-print-area {
+    display: none !important;
+  }
+
+  body.print-report-mode #report-print-area {
+    display: block !important;
+    page: reportPage;
+    width: 100% !important;
+    max-width: 100% !important;
+    padding: 8mm !important;
+    color: #0f172a !important;
+    background: #ffffff !important;
+    font-size: 12px !important;
+  }
 }
+
