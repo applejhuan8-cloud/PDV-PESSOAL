@@ -68,20 +68,46 @@ describe('PDV Pessoal 2.0 — Fundação Técnica (PGLite + Drizzle + Express)',
         expect.arrayContaining([
           'accounts_payable',
           'app_settings',
+          'audit_logs',
+          'auth_sessions',
+          'batch_movements',
           'cash_movements',
           'cash_sessions',
           'categories',
+          'commission_rules',
+          'customer_credit_ledger',
+          'customer_credit_limit_logs',
+          'customer_interactions',
+          'customer_receivable_payments',
+          'customer_receivables',
+          'customers',
           'financial_entries',
+          'inventory_count_items',
+          'inventory_counts',
+          'notifications',
+          'operators',
           'payable_payments',
           'payments',
+          'product_batches',
+          'product_kit_items',
           'product_price_history',
           'products',
+          'promotions',
           'purchase_items',
           'purchase_return_items',
           'purchase_returns',
           'purchases',
+          'customer_receivable_reversals',
+          'receivable_renegotiations',
+          'sale_applied_discounts',
+          'sale_cancellations',
+          'sale_item_kit_components',
           'sale_items',
+          'sale_return_items',
+          'sale_returns',
           'sales',
+          'sales_commissions',
+          'sales_goals',
           'schema_migrations',
           'stock_movements',
           'suppliers',
@@ -91,7 +117,15 @@ describe('PDV Pessoal 2.0 — Fundação Técnica (PGLite + Drizzle + Express)',
       const migRes = await ctx.client.query<{ version: string; name: string }>(
         `SELECT version, name FROM schema_migrations ORDER BY version ASC;`
       );
-      expect(migRes.rows.map((r) => r.version)).toEqual(['0001', '0002', '0003', '0004', '0005']);
+      expect(migRes.rows.map((r) => r.version)).toEqual([
+        '0001',
+        '0002',
+        '0003',
+        '0004',
+        '0005',
+        '0006',
+        '0007',
+      ]);
     } finally {
       await ctx.close();
     }
@@ -2508,6 +2542,2279 @@ describe('PDV Pessoal 2.0 — Etapa 04: Caixa, Financeiro e Relatórios Gerencia
     }
   });
 });
+
+describe('PDV Pessoal 2.0 — Etapa 05 Ampliada: Operação Avançada, Automação e Inteligência Comercial', () => {
+  const tempDirs: string[] = [];
+
+  function makeTempDbDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdv-etapa05-test-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir && fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('26. Operadores, RBAC no backend e logs de auditoria', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      const listRes = await fetch(`${srv.baseUrl}/api/operators`);
+      expect(listRes.status).toBe(200);
+      const { operators } = (await listRes.json()) as {
+        operators: { id: string; role: string; maxDiscountPercent: number }[];
+      };
+      expect(operators.some((o) => o.id === 'op_admin')).toBe(true);
+      expect(operators.some((o) => o.id === 'op_cashier')).toBe(true);
+
+      const prodRes = await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_rbac_1',
+          name: 'Produto RBAC',
+          salePriceCents: 10000,
+          costPriceCents: 5000,
+          stock: 10,
+          category: 'Geral',
+        }),
+      });
+      expect(prodRes.status).toBe(201);
+
+      // Operador caixa (maxDiscountPercent = 10) não pode conceder 25% de desconto
+      const blockedSaleRes = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-operator-id': 'op_cashier',
+        },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_rbac_1', qty: 1 }],
+          discountPercent: 25,
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(blockedSaleRes.status).toBe(403);
+
+      // Operador caixa não pode alterar configurações comerciais nem criar promoções
+      const blockedSettings = await fetch(`${srv.baseUrl}/api/settings/commercial`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-operator-id': 'op_cashier',
+        },
+        body: JSON.stringify({ storeName: 'Loja Inválida' }),
+      });
+      expect(blockedSettings.status).toBe(403);
+
+      const blockedPromo = await fetch(`${srv.baseUrl}/api/promotions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-operator-id': 'op_cashier',
+        },
+        body: JSON.stringify({
+          name: 'Promo Sem Permissão',
+          promoType: 'percent',
+          scope: 'all',
+          discountPercent: 5,
+        }),
+      });
+      expect(blockedPromo.status).toBe(403);
+
+      // Criar novo operador customizado e realizar venda dentro do limite permitido
+      const createOp = await fetch(`${srv.baseUrl}/api/operators`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'op_sup_test',
+          name: 'Supervisor Turno',
+          role: 'manager',
+          canCancelSale: true,
+          canRefundSale: true,
+          canOverrideDiscount: true,
+          maxDiscountPercent: 30,
+          canApproveInventory: true,
+          canManagePromotions: true,
+          canManageSettings: false,
+        }),
+      });
+      expect(createOp.status).toBe(201);
+
+      const okSale = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-operator-id': 'op_sup_test',
+        },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_rbac_1', qty: 1 }],
+          discountPercent: 20,
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(okSale.status).toBe(201);
+
+      // Operador caixa tentando cancelar venda -> 403
+      const { sale } = (await okSale.json()) as { sale: { id: string } };
+      const blockedCancel = await fetch(`${srv.baseUrl}/api/sales/${sale.id}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-operator-id': 'op_cashier',
+        },
+        body: JSON.stringify({ reason: 'Tentativa sem permissão' }),
+      });
+      expect(blockedCancel.status).toBe(403);
+
+      // Operador supervisor cancela a venda e gera registro de auditoria
+      const okCancel = await fetch(`${srv.baseUrl}/api/sales/${sale.id}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-operator-id': 'op_sup_test',
+        },
+        body: JSON.stringify({ reason: 'Cancelamento autorizado pelo supervisor' }),
+      });
+      expect(okCancel.status).toBe(200);
+
+      const auditRes = await fetch(`${srv.baseUrl}/api/operators/audit-logs`);
+      expect(auditRes.status).toBe(200);
+      const { logs } = (await auditRes.json()) as { logs: { action: string }[] };
+      expect(logs.some((l) => l.action === 'sale_cancelled')).toBe(true);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('27. Pós-venda: devolução parcial, crédito em loja, troca com diferença e cancelamento protegido', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      // Abrir caixa para validar estornos em dinheiro
+      const cashOpen = await fetch(`${srv.baseUrl}/api/cash-sessions/open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ openedBy: 'Admin', openingBalanceCents: 10000 }),
+      });
+      expect(cashOpen.status).toBe(201);
+
+      await fetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'cust_pos_1', name: 'Mariana Souza', creditLimitCents: 50000 }),
+      });
+
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_pos_a',
+          name: 'Camisa Polo',
+          salePriceCents: 5000,
+          costPriceCents: 2500,
+          stock: 10,
+        }),
+      });
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_pos_b',
+          name: 'Jaqueta Jeans',
+          salePriceCents: 8000,
+          costPriceCents: 4000,
+          stock: 5,
+        }),
+      });
+
+      // Venda 1: 2x Camisa Polo = 10000 cents em Dinheiro
+      const sale1Res = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_pos_1',
+          items: [{ productId: 'prod_pos_a', qty: 2 }],
+          paymentMethod: 'Dinheiro',
+          amountReceivedCents: 10000,
+        }),
+      });
+      expect(sale1Res.status).toBe(201);
+      const sale1 = ((await sale1Res.json()) as {
+        sale: { id: string; items: { id: string }[] };
+      }).sale;
+
+      // Devolução parcial (1 unidade = 5000 cents) em dinheiro com reentrada no estoque
+      const ret1Res = await fetch(`${srv.baseUrl}/api/sales/${sale1.id}/returns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          returnType: 'partial',
+          reason: 'Tamanho não serviu',
+          responsible: 'Admin',
+          refundMethod: 'cash',
+          restock: true,
+          items: [{ saleItemId: sale1.items[0].id, qty: 1, restock: true }],
+        }),
+      });
+      expect(ret1Res.status).toBe(201);
+      const ret1Json = (await ret1Res.json()) as {
+        saleReturn: { refundAmountCents: number; totalReturnedCents: number };
+        sale: { status: string; returnedCents: number };
+      };
+      expect(ret1Json.saleReturn.refundAmountCents).toBe(5000);
+      expect(ret1Json.sale.status).toBe('partially_returned');
+      expect(ret1Json.sale.returnedCents).toBe(5000);
+
+      // Tentar devolver mais 2 unidades (restou apenas 1) -> 409
+      const overReturn = await fetch(`${srv.baseUrl}/api/sales/${sale1.id}/returns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          returnType: 'partial',
+          reason: 'Excesso',
+          responsible: 'Admin',
+          refundMethod: 'cash',
+          items: [{ saleItemId: sale1.items[0].id, qty: 2 }],
+        }),
+      });
+      expect(overReturn.status).toBe(409);
+
+      // Troca da unidade restante (5000) por Jaqueta Jeans (8000) -> diferença de 3000 em Pix
+      const exchRes = await fetch(`${srv.baseUrl}/api/sales/${sale1.id}/returns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          returnType: 'exchange',
+          reason: 'Troca por outro modelo',
+          responsible: 'Admin',
+          refundMethod: 'none',
+          restock: true,
+          items: [{ saleItemId: sale1.items[0].id, qty: 1 }],
+          exchangeItems: [{ productId: 'prod_pos_b', qty: 1 }],
+          exchangePaymentMethod: 'Pix',
+        }),
+      });
+      expect(exchRes.status).toBe(201);
+      const exchJson = (await exchRes.json()) as {
+        saleReturn: { exchangeSaleId: string | null; exchangeDifferenceCents: number };
+        exchangeSale: { totalCents: number } | null;
+      };
+      expect(exchJson.saleReturn.exchangeSaleId).toBeTruthy();
+      expect(exchJson.saleReturn.exchangeDifferenceCents).toBe(3000);
+      expect(exchJson.exchangeSale?.totalCents).toBe(8000);
+
+      // Verificar estoque: Camisa Polo voltou para 10 (10 - 2 + 1 + 1); Jaqueta caiu para 4
+      const prodARes = await fetch(`${srv.baseUrl}/api/products/prod_pos_a`);
+      expect(((await prodARes.json()) as { product: { stock: number } }).product.stock).toBe(10);
+      const prodBRes = await fetch(`${srv.baseUrl}/api/products/prod_pos_b`);
+      expect(((await prodBRes.json()) as { product: { stock: number } }).product.stock).toBe(4);
+
+      // Conferir caixa aberto: 10000 inicial + 10000 venda - 5000 estorno = 15000 esperado em dinheiro
+      const cashCurRes = await fetch(`${srv.baseUrl}/api/cash-sessions/active`);
+      expect(cashCurRes.status).toBe(200);
+      const cashCur = ((await cashCurRes.json()) as {
+        session: { expectedCashCents: number; refundsCents: number };
+      }).session;
+      expect(cashCur.refundsCents).toBe(5000);
+      expect(cashCur.expectedCashCents).toBe(15000);
+
+      // Venda 2 para testar cancelamento e devolução em crédito do cliente
+      const sale2Res = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_pos_1',
+          items: [{ productId: 'prod_pos_a', qty: 1 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      const sale2Id = ((await sale2Res.json()) as { sale: { id: string } }).sale.id;
+
+      const cancelRes = await fetch(`${srv.baseUrl}/api/sales/${sale2Id}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          reason: 'Desistência imediata do cliente',
+          refundMethod: 'store_credit',
+          restock: true,
+        }),
+      });
+      expect(cancelRes.status).toBe(200);
+      const cancelJson = (await cancelRes.json()) as { sale: { status: string } };
+      expect(cancelJson.sale.status).toBe('cancelled');
+
+      // Cancelamento duplicado -> 409
+      const dupCancel = await fetch(`${srv.baseUrl}/api/sales/${sale2Id}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({ reason: 'Duplicado' }),
+      });
+      expect(dupCancel.status).toBe(409);
+
+      // Crédito do cliente deve ter subido para 5000 cents
+      const custGet = await fetch(`${srv.baseUrl}/api/customers/cust_pos_1`);
+      const custJson = (await custGet.json()) as { customer: { storeCreditCents: number } };
+      expect(custJson.customer.storeCreditCents).toBe(5000);
+
+      // DELETE físico em /api/sales/:id continua bloqueado (405)
+      const delSale = await fetch(`${srv.baseUrl}/api/sales/${sale2Id}`, { method: 'DELETE' });
+      expect(delSale.status).toBe(405);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('28. Motor de promoções: tipos, vigência, conflitos, limite de uso e registro na venda', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_promo_1',
+          name: 'Refrigerante Lata',
+          category: 'Bebidas',
+          salePriceCents: 600,
+          stock: 50,
+        }),
+      });
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_promo_2',
+          name: 'Salgado Assado',
+          category: 'Lanches',
+          salePriceCents: 1000,
+          stock: 50,
+        }),
+      });
+
+      // Promoção 1: Leve 3 Pague 2 no Refrigerante (combinable=false, prioridade 10, limite de 1 uso)
+      const p1 = await fetch(`${srv.baseUrl}/api/promotions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          id: 'promo_bxgy',
+          name: 'Leve 3 Pague 2 Refri',
+          promoType: 'buy_x_get_y',
+          scope: 'product',
+          productId: 'prod_promo_1',
+          buyQty: 2,
+          getQty: 1,
+          priority: 10,
+          combinable: false,
+          usageLimit: 1,
+        }),
+      });
+      expect(p1.status).toBe(201);
+
+      // Promoção 2: Desconto progressivo em Lanches (3+ un = 20%)
+      const p2 = await fetch(`${srv.baseUrl}/api/promotions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          id: 'promo_prog',
+          name: 'Combo Lanches Progressivo',
+          promoType: 'progressive_qty',
+          scope: 'category',
+          categoryName: 'Lanches',
+          progressiveTiers: [
+            { minQty: 2, discountPercent: 10 },
+            { minQty: 3, discountPercent: 20 },
+          ],
+          priority: 20,
+          combinable: true,
+        }),
+      });
+      expect(p2.status).toBe(201);
+
+      // Avaliação prévia com 3 Refris (1800 -> 1 grátis = 600 desc) + 3 Salgados (3000 -> 20% = 600 desc)
+      const evalRes = await fetch(`${srv.baseUrl}/api/promotions/evaluate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [
+            { productId: 'prod_promo_1', qty: 3 },
+            { productId: 'prod_promo_2', qty: 3 },
+          ],
+          manualDiscountPercent: 0,
+        }),
+      });
+      expect(evalRes.status).toBe(200);
+      const { evaluation } = (await evalRes.json()) as {
+        evaluation: {
+          subtotalCents: number;
+          promotionDiscountCents: number;
+          totalCents: number;
+        };
+      };
+      expect(evaluation.subtotalCents).toBe(4800);
+      expect(evaluation.promotionDiscountCents).toBe(1200);
+      expect(evaluation.totalCents).toBe(3600);
+
+      // Finalizar venda consumindo o usageLimit=1 da promo_bxgy
+      const saleRes = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [
+            { productId: 'prod_promo_1', qty: 3 },
+            { productId: 'prod_promo_2', qty: 3 },
+          ],
+          paymentMethod: 'Pix',
+          applyPromotions: true,
+        }),
+      });
+      expect(saleRes.status).toBe(201);
+      const saleJson = (await saleRes.json()) as {
+        sale: { totalCents: number; discountCents: number };
+      };
+      expect(saleJson.sale.discountCents).toBe(1200);
+      expect(saleJson.sale.totalCents).toBe(3600);
+
+      // Segunda avaliação: promo_bxgy atingiu usageLimit=1, portanto não aplica mais!
+      const eval2Res = await fetch(`${srv.baseUrl}/api/promotions/evaluate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_promo_1', qty: 3 }],
+          manualDiscountPercent: 0,
+        }),
+      });
+      const eval2 = ((await eval2Res.json()) as {
+        evaluation: { promotionDiscountCents: number };
+      }).evaluation;
+      expect(eval2.promotionDiscountCents).toBe(0);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('29. Kits e combos: estoque virtual, baixa atômica de componentes e devolução restaurando componentes', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'comp_caf_1',
+          name: 'Café 250g',
+          salePriceCents: 1500,
+          costPriceCents: 800,
+          stock: 6,
+        }),
+      });
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'comp_xic_1',
+          name: 'Xícara Porcelana',
+          salePriceCents: 2000,
+          costPriceCents: 1000,
+          stock: 4,
+        }),
+      });
+
+      // Kit usa 2 Cafés + 1 Xícara => estoque virtual = min(floor(6/2), floor(4/1)) = 3
+      const kitRes = await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'kit_manha_1',
+          name: 'Kit Café da Manhã',
+          salePriceCents: 4500,
+          isKit: true,
+          kitComponents: [
+            { componentProductId: 'comp_caf_1', qty: 2 },
+            { componentProductId: 'comp_xic_1', qty: 1 },
+          ],
+        }),
+      });
+      expect(kitRes.status).toBe(201);
+      const { product: kit } = (await kitRes.json()) as {
+        product: { stock: number; costPriceCents: number; isKit: boolean };
+      };
+      expect(kit.isKit).toBe(true);
+      expect(kit.stock).toBe(3);
+      expect(kit.costPriceCents).toBe(2600); // 2*800 + 1*1000
+
+      // Tentar vender 4 kits (exige 8 cafés, só há 6) -> 409 sem alterar nada
+      const overKitSale = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'kit_manha_1', qty: 4 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(overKitSale.status).toBe(409);
+
+      // Vender 2 kits -> baixa 4 cafés (fica 2) e 2 xícaras (fica 2) -> kit fica com estoque virtual 1
+      const okKitSale = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'kit_manha_1', qty: 2 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(okKitSale.status).toBe(201);
+      const { sale } = (await okKitSale.json()) as {
+        sale: { id: string; items: { id: string }[] };
+      };
+
+      const cafAfter = await fetch(`${srv.baseUrl}/api/products/comp_caf_1`);
+      expect(((await cafAfter.json()) as { product: { stock: number } }).product.stock).toBe(2);
+      const xicAfter = await fetch(`${srv.baseUrl}/api/products/comp_xic_1`);
+      expect(((await xicAfter.json()) as { product: { stock: number } }).product.stock).toBe(2);
+      const kitAfter = await fetch(`${srv.baseUrl}/api/products/kit_manha_1`);
+      expect(((await kitAfter.json()) as { product: { stock: number } }).product.stock).toBe(1);
+
+      // Devolver 1 kit -> devolve 2 cafés e 1 xícara ao estoque
+      const retKit = await fetch(`${srv.baseUrl}/api/sales/${sale.id}/returns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          returnType: 'partial',
+          reason: 'Devolução parcial kit',
+          responsible: 'Admin',
+          refundMethod: 'pix',
+          restock: true,
+          items: [{ saleItemId: sale.items[0].id, qty: 1 }],
+        }),
+      });
+      expect(retKit.status).toBe(201);
+
+      const cafRestocked = await fetch(`${srv.baseUrl}/api/products/comp_caf_1`);
+      expect(((await cafRestocked.json()) as { product: { stock: number } }).product.stock).toBe(4);
+      const xicRestocked = await fetch(`${srv.baseUrl}/api/products/comp_xic_1`);
+      expect(((await xicRestocked.json()) as { product: { stock: number } }).product.stock).toBe(3);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('30. Gerador automático de código EAN-13 válido e SKU único sem colisão', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      const gen1 = await fetch(`${srv.baseUrl}/api/products/generate-barcode`, { method: 'POST' });
+      expect(gen1.status).toBe(200);
+      const g1 = (await gen1.json()) as { barcode: string; suggestedSku: string };
+      expect(g1.barcode).toMatch(/^\d{13}$/);
+      expect(g1.suggestedSku.length).toBeGreaterThan(2);
+
+      // Validar dígito verificador EAN-13
+      const digits = g1.barcode.split('').map(Number);
+      let sum = 0;
+      for (let i = 0; i < 12; i++) {
+        sum += digits[i] * (i % 2 === 0 ? 1 : 3);
+      }
+      const checkDigit = (10 - (sum % 10)) % 10;
+      expect(digits[12]).toBe(checkDigit);
+
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Produto EAN',
+          barcode: g1.barcode,
+          sku: g1.suggestedSku,
+          salePriceCents: 1000,
+          stock: 1,
+        }),
+      });
+
+      const gen2 = await fetch(`${srv.baseUrl}/api/products/generate-barcode`, { method: 'POST' });
+      const g2 = (await gen2.json()) as { barcode: string; suggestedSku: string };
+      expect(g2.barcode).not.toBe(g1.barcode);
+      expect(g2.suggestedSku).not.toBe(g1.suggestedSku);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('31. Inventário físico e contagem com delta concorrente, justificativa obrigatória e imutabilidade', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_inv_1',
+          name: 'Arroz 5kg',
+          category: 'Mercearia',
+          salePriceCents: 2800,
+          stock: 20,
+        }),
+      });
+
+      // Abre inventário por categoria Mercearia (snapshot = 20)
+      const createInv = await fetch(`${srv.baseUrl}/api/inventories`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Contagem Mercearia',
+          scope: 'category',
+          categoryFilter: 'Mercearia',
+          openedBy: 'Supervisor',
+        }),
+      });
+      expect(createInv.status).toBe(201);
+      const { inventoryCount } = (await createInv.json()) as {
+        inventoryCount: { id: string; items: { productId: string; snapshotStock: number }[] };
+      };
+      expect(inventoryCount.items[0].snapshotStock).toBe(20);
+
+      // Enquanto contagem está aberta, vende 2 unidades (estoque vai a 18 => concurrentDelta = -2)
+      const saleDuringInv = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_inv_1', qty: 2 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(saleDuringInv.status).toBe(201);
+
+      // Registra contagem física = 16 SEM justificativa (referência atual é 18 => divergência -2)
+      await fetch(`${srv.baseUrl}/api/inventories/${inventoryCount.id}/items`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_inv_1', countedStock: 16 }],
+        }),
+      });
+
+      // Tentar aprovar sem justificativa -> 400
+      const noReasonApprove = await fetch(
+        `${srv.baseUrl}/api/inventories/${inventoryCount.id}/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+          body: JSON.stringify({ approvedBy: 'Admin' }),
+        }
+      );
+      expect(noReasonApprove.status).toBe(400);
+
+      // Adiciona justificativa
+      await fetch(`${srv.baseUrl}/api/inventories/${inventoryCount.id}/items`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_inv_1', countedStock: 16, reason: 'Pacotes avariados' }],
+        }),
+      });
+
+      // Operador caixa tentando aprovar -> 403
+      const cashierApprove = await fetch(
+        `${srv.baseUrl}/api/inventories/${inventoryCount.id}/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_cashier' },
+          body: JSON.stringify({ approvedBy: 'Caixa' }),
+        }
+      );
+      expect(cashierApprove.status).toBe(403);
+
+      // Admin aprova -> 200 e ajusta estoque para 16
+      const okApprove = await fetch(
+        `${srv.baseUrl}/api/inventories/${inventoryCount.id}/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+          body: JSON.stringify({ approvedBy: 'Admin' }),
+        }
+      );
+      expect(okApprove.status).toBe(200);
+
+      const prodAfter = await fetch(`${srv.baseUrl}/api/products/prod_inv_1`);
+      expect(((await prodAfter.json()) as { product: { stock: number } }).product.stock).toBe(16);
+
+      // Trigger de imutabilidade no banco impede alteração posterior do inventário aprovado
+      await expect(
+        ctx.client.query(
+          `UPDATE inventory_counts SET title = 'Adulterado' WHERE id = $1`,
+          [inventoryCount.id]
+        )
+      ).rejects.toThrow(/imut[aá]vel/i);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('32. Controle de lotes e validade opcional com alertas e baixa FIFO na venda', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      const today = new Date();
+      const yesterdayIso = new Date(today.getTime() - 86400000).toISOString().slice(0, 10);
+      const plus5Iso = new Date(today.getTime() + 5 * 86400000).toISOString().slice(0, 10);
+      const plus60Iso = new Date(today.getTime() + 60 * 86400000).toISOString().slice(0, 10);
+
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_lote_1',
+          name: 'Iogurte Natural',
+          salePriceCents: 650,
+          stock: 15,
+          trackBatches: true,
+        }),
+      });
+
+      // Lote vencido (qty 2)
+      await fetch(`${srv.baseUrl}/api/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productId: 'prod_lote_1',
+          batchNumber: 'LOT-VENC',
+          qty: 2,
+          expiryDate: yesterdayIso,
+        }),
+      });
+
+      // Lote vencendo em breve (qty 4) — deve ser consumido primeiro no FIFO
+      const bSoonRes = await fetch(`${srv.baseUrl}/api/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productId: 'prod_lote_1',
+          batchNumber: 'LOT-FIFO-1',
+          qty: 4,
+          expiryDate: plus5Iso,
+        }),
+      });
+      const bSoonId = ((await bSoonRes.json()) as { batch: { id: string } }).batch.id;
+
+      // Lote distante (qty 6)
+      const bFarRes = await fetch(`${srv.baseUrl}/api/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productId: 'prod_lote_1',
+          batchNumber: 'LOT-FIFO-2',
+          qty: 6,
+          expiryDate: plus60Iso,
+        }),
+      });
+      const bFarId = ((await bFarRes.json()) as { batch: { id: string } }).batch.id;
+
+      const sumRes = await fetch(`${srv.baseUrl}/api/batches/summary`);
+      const { summary } = (await sumRes.json()) as {
+        summary: { expiredCount: number; expiringSoonCount: number };
+      };
+      expect(summary.expiredCount).toBe(1);
+      expect(summary.expiringSoonCount).toBe(1);
+
+      // Venda de 5 unidades deve zerar LOT-VENC? Não, FIFO consome lotes em ordem de validade:
+      // 2 de LOT-VENC + 3 de LOT-FIFO-1 = 5 (ou lotes ativos não vencidos conforme ordem)
+      // Vamos conferir que as 5 unidades foram abatidas dos lotes pela menor data de validade
+      const saleRes = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_lote_1', qty: 7 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(saleRes.status).toBe(201);
+
+      const batchesRes = await fetch(`${srv.baseUrl}/api/batches?productId=prod_lote_1`);
+      const { batches } = (await batchesRes.json()) as {
+        batches: { id: string; batchNumber: string; qty: number }[];
+      };
+      const remainingTotal = batches.reduce((acc, b) => acc + b.qty, 0);
+      expect(remainingTotal).toBe(5); // 2 (vencido protegido) + 4 + 6 - 7 = 5
+      expect(batches.find((b) => b.batchNumber === 'LOT-VENC')?.qty).toBe(2);
+      expect(batches.find((b) => b.id === bSoonId)?.qty).toBe(0);
+      expect(batches.find((b) => b.id === bFarId)?.qty).toBe(3);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('33. Clientes, limite de crédito, crediário parcelado, quitação e crédito em loja', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_cli_1',
+          name: 'Liquidificador',
+          salePriceCents: 15000,
+          stock: 10,
+        }),
+      });
+
+      const custRes = await fetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'cust_cred_1',
+          name: 'Carlos Pereira',
+          document: '52998224725',
+          creditLimitCents: 20000,
+        }),
+      });
+      expect(custRes.status).toBe(201);
+
+      // Tentar comprar 2x (30000 > limite 20000) no Crediário -> 409
+      const overLimit = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_cred_1',
+          items: [{ productId: 'prod_cli_1', qty: 2 }],
+          paymentMethod: 'Crediário',
+          creditInstallmentsCount: 2,
+        }),
+      });
+      expect(overLimit.status).toBe(409);
+
+      // Comprar 1x (15000 <= 20000) em 3x no Crediário -> cria 3 parcelas de 5000
+      const okCredSale = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_cred_1',
+          items: [{ productId: 'prod_cli_1', qty: 1 }],
+          paymentMethod: 'Crediário',
+          creditInstallmentsCount: 3,
+          creditFirstDueDate: '2026-12-30',
+        }),
+      });
+      expect(okCredSale.status).toBe(201);
+
+      const recRes = await fetch(`${srv.baseUrl}/api/customers/receivables/list?customerId=cust_cred_1`);
+      const { receivables } = (await recRes.json()) as {
+        receivables: { id: string; originalAmountCents: number; status: string }[];
+      };
+      expect(receivables.length).toBe(3);
+      expect(receivables.every((r) => r.originalAmountCents === 5000)).toBe(true);
+
+      // Quitar 1ª parcela
+      const payRec = await fetch(
+        `${srv.baseUrl}/api/customers/receivables/${receivables[0].id}/payments`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amountCents: 5000, method: 'Pix', note: 'Parcela 1' }),
+        }
+      );
+      expect(payRec.status).toBe(201);
+      const payJson = (await payRec.json()) as { receivable: { status: string } };
+      expect(payJson.receivable.status).toBe('paid');
+
+      // Adicionar crédito manual em loja (20000) e pagar uma venda com Crédito Cliente
+      await fetch(`${srv.baseUrl}/api/customers/cust_cred_1/credit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          entryType: 'credit',
+          amountCents: 20000,
+          note: 'Adiantamento cliente',
+        }),
+      });
+
+      const storeCreditSale = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_cred_1',
+          items: [{ productId: 'prod_cli_1', qty: 1 }],
+          paymentMethod: 'Crédito Cliente',
+        }),
+      });
+      expect(storeCreditSale.status).toBe(201);
+
+      const custDetailRes = await fetch(`${srv.baseUrl}/api/customers/cust_cred_1`);
+      const custDetail = (await custDetailRes.json()) as {
+        customer: { storeCreditCents: number; openReceivablesCents: number };
+      };
+      expect(custDetail.customer.storeCreditCents).toBe(5000);
+      expect(custDetail.customer.openReceivablesCents).toBe(10000);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('34. CSV: exportação sanitizada anti-fórmula, preview linha a linha e confirmação explícita de sobrescrita', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '=CMD("calc")',
+          sku: 'SKU-CSV-1',
+          salePriceCents: 1990,
+          costPriceCents: 1000,
+          stock: 5,
+        }),
+      });
+
+      const expRes = await fetch(`${srv.baseUrl}/api/csv/export/products`);
+      expect(expRes.status).toBe(200);
+      const { csv } = (await expRes.json()) as { csv: string };
+      // Proteção contra formula injection: inicia com aspa simples
+      expect(csv).toContain("'=CMD");
+
+      const importCsvText = [
+        'nome;sku;codigo_barras;categoria;unidade;preco_custo;preco_venda;estoque;estoque_minimo;ativo;descricao',
+        'Produto Atualizado CSV;SKU-CSV-1;;Geral;un;12.00;25.00;8;2;sim;Atualizado',
+        'Produto Novo CSV;SKU-CSV-2;;Geral;un;5.00;12.50;15;3;sim;Novo',
+        ';SKU-INV;;Geral;un;5.00;0;5;0;sim;Linha invalida',
+      ].join('\n');
+
+      const prevRes = await fetch(`${srv.baseUrl}/api/csv/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entity: 'products', csvText: importCsvText }),
+      });
+      expect(prevRes.status).toBe(200);
+      const { preview } = (await prevRes.json()) as {
+        preview: {
+          validRows: number;
+          errors: unknown[];
+          updateCount: number;
+          createCount: number;
+          overwriteRequired: boolean;
+        };
+      };
+      expect(preview.validRows).toBe(2);
+      expect(preview.errors.length).toBe(1);
+      expect(preview.updateCount).toBe(1);
+      expect(preview.createCount).toBe(1);
+      expect(preview.overwriteRequired).toBe(true);
+
+      // Importação sem confirmOverwrite quando há atualização -> 409
+      const validCsvOnly = [
+        'nome;sku;codigo_barras;categoria;unidade;preco_custo;preco_venda;estoque;estoque_minimo;ativo;descricao',
+        'Produto Atualizado CSV;SKU-CSV-1;;Geral;un;12.00;25.00;8;2;sim;Atualizado',
+        'Produto Novo CSV;SKU-CSV-2;;Geral;un;5.00;12.50;15;3;sim;Novo',
+      ].join('\n');
+
+      const blockedImp = await fetch(`${srv.baseUrl}/api/csv/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entity: 'products',
+          csvText: validCsvOnly,
+          confirmOverwrite: false,
+        }),
+      });
+      expect(blockedImp.status).toBe(409);
+
+      // Com confirmOverwrite: true -> sucesso sem duplicar SKU-CSV-1
+      const okImp = await fetch(`${srv.baseUrl}/api/csv/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entity: 'products',
+          csvText: validCsvOnly,
+          confirmOverwrite: true,
+        }),
+      });
+      expect(okImp.status).toBe(200);
+
+      const listProds = await fetch(`${srv.baseUrl}/api/products?status=all`);
+      const { products: allProds } = (await listProds.json()) as {
+        products: { sku: string; salePriceCents: number }[];
+      };
+      expect(allProds.filter((p) => p.sku === 'SKU-CSV-1').length).toBe(1);
+      expect(allProds.find((p) => p.sku === 'SKU-CSV-1')?.salePriceCents).toBe(2500);
+      expect(allProds.some((p) => p.sku === 'SKU-CSV-2')).toBe(true);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('35. Configurações comerciais e central de notificações internas deduplicadas', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      const saveSettings = await fetch(`${srv.baseUrl}/api/settings/commercial`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          storeName: 'Mercado Central Silva',
+          document: '12.345.678/0001-99',
+          defaultPrintFormat: 'a4',
+          expiryAlertDays: 45,
+          dailySalesGoalCents: 250000,
+          monthlySalesGoalCents: 5000000,
+        }),
+      });
+      expect(saveSettings.status).toBe(200);
+
+      const getSettings = await fetch(`${srv.baseUrl}/api/settings/commercial`);
+      const { settings } = (await getSettings.json()) as {
+        settings: { storeName: string; expiryAlertDays: number; dailySalesGoalCents: number };
+      };
+      expect(settings.storeName).toBe('Mercado Central Silva');
+      expect(settings.expiryAlertDays).toBe(45);
+      expect(settings.dailySalesGoalCents).toBe(250000);
+
+      // Criar produto com estoque baixo para disparar notificação
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_notif_1',
+          name: 'Açúcar 1kg',
+          salePriceCents: 500,
+          stock: 1,
+          minStock: 5,
+        }),
+      });
+
+      const sync1 = await fetch(`${srv.baseUrl}/api/notifications/sync`, { method: 'POST' });
+      expect(sync1.status).toBe(200);
+      const s1 = (await sync1.json()) as {
+        notifications: { id: string; eventKey: string; category: string; isRead: boolean }[];
+        unreadCount: number;
+      };
+      const lowNotifs = s1.notifications.filter((n) => n.category === 'low_stock');
+      expect(lowNotifs.length).toBeGreaterThanOrEqual(1);
+
+      // Segundo sync não deve duplicar o mesmo eventKey
+      const sync2 = await fetch(`${srv.baseUrl}/api/notifications/sync`, { method: 'POST' });
+      const s2 = (await sync2.json()) as {
+        notifications: { id: string; eventKey: string }[];
+      };
+      const matchingKey = s2.notifications.filter(
+        (n) => n.eventKey === lowNotifs[0].eventKey
+      );
+      expect(matchingKey.length).toBe(1);
+
+      // Marcar como lida e dispensar
+      const readRes = await fetch(`${srv.baseUrl}/api/notifications/${lowNotifs[0].id}/read`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isRead: true }),
+      });
+      expect(readRes.status).toBe(200);
+
+      const dismissRes = await fetch(
+        `${srv.baseUrl}/api/notifications/${lowNotifs[0].id}/dismiss`,
+        { method: 'POST' }
+      );
+      expect(dismissRes.status).toBe(200);
+
+      const listAfter = await fetch(`${srv.baseUrl}/api/notifications`);
+      const afterJson = (await listAfter.json()) as {
+        notifications: { id: string }[];
+      };
+      expect(afterJson.notifications.some((n) => n.id === lowNotifs[0].id)).toBe(false);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('36. Persistência em disco e backup/restauração completos da Etapa 05', async () => {
+    const dbDir = makeTempDbDir();
+    const ctx1 = await createDatabase(dbDir);
+    const srv1 = await startTestServer(ctx1);
+    let exportedBackup: unknown = null;
+
+    try {
+      await fetch(`${srv1.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'cust_bkp_5',
+          name: 'Cliente Backup 5',
+          creditLimitCents: 10000,
+        }),
+      });
+      await fetch(`${srv1.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_bkp_5',
+          name: 'Produto Backup 5',
+          salePriceCents: 3000,
+          stock: 10,
+          trackBatches: true,
+        }),
+      });
+      await fetch(`${srv1.baseUrl}/api/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productId: 'prod_bkp_5',
+          batchNumber: 'BKP-L1',
+          qty: 5,
+          expiryDate: '2027-06-30',
+        }),
+      });
+      await fetch(`${srv1.baseUrl}/api/promotions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          id: 'promo_bkp_5',
+          name: 'Promo Backup 5',
+          promoType: 'percent',
+          scope: 'all',
+          discountPercent: 10,
+        }),
+      });
+
+      const expRes = await fetch(`${srv1.baseUrl}/api/backup/export`);
+      expect(expRes.status).toBe(200);
+      exportedBackup = await expRes.json();
+
+      const valRes = await fetch(`${srv1.baseUrl}/api/backup/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(exportedBackup),
+      });
+      expect(valRes.status).toBe(200);
+      const valJson = (await valRes.json()) as {
+        counts: {
+          operators: number;
+          customers: number;
+          promotions: number;
+          productBatches: number;
+        };
+      };
+      expect(valJson.counts.operators).toBeGreaterThanOrEqual(2);
+      expect(valJson.counts.customers).toBe(1);
+      expect(valJson.counts.promotions).toBe(1);
+      expect(valJson.counts.productBatches).toBe(1);
+    } finally {
+      await srv1.close();
+      await ctx1.close();
+    }
+
+    // Reabre mesmo diretório em disco
+    const ctx2 = await createDatabase(dbDir);
+    const srv2 = await startTestServer(ctx2);
+    try {
+      const custRes = await fetch(`${srv2.baseUrl}/api/customers/cust_bkp_5`);
+      expect(custRes.status).toBe(200);
+      const promoRes = await fetch(`${srv2.baseUrl}/api/promotions/promo_bkp_5`);
+      expect(promoRes.status).toBe(200);
+    } finally {
+      await srv2.close();
+      await ctx2.close();
+    }
+
+    // Restaura em banco novo com triggers ativos
+    const ctx3 = await createDatabase(':memory:');
+    const srv3 = await startTestServer(ctx3);
+    try {
+      const resRestore = await fetch(`${srv3.baseUrl}/api/backup/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true, backup: exportedBackup }),
+      });
+      expect(resRestore.status).toBe(200);
+
+      const custRestored = await fetch(`${srv3.baseUrl}/api/customers/cust_bkp_5`);
+      expect(custRestored.status).toBe(200);
+      const batchesRestored = await fetch(`${srv3.baseUrl}/api/batches?productId=prod_bkp_5`);
+      const bJson = (await batchesRestored.json()) as { batches: { batchNumber: string }[] };
+      expect(bJson.batches.some((b) => b.batchNumber === 'BKP-L1')).toBe(true);
+    } finally {
+      await srv3.close();
+      await ctx3.close();
+    }
+  });
+});
+
+describe('PDV Pessoal 2.0 — Evolução Completa (Migration 0007)', () => {
+  const tempDirs: string[] = [];
+
+  function makeTempDbDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdv-0007-test-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir && fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('37. Autenticação real, bootstrap único, bloqueio após 5 falhas, troca/reset de senha, RBAC e auditoria expandida', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      const statusRes = await fetch(`${srv.baseUrl}/api/auth/status`);
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as {
+        needsBootstrap: boolean;
+        hasPasswordUsers: boolean;
+      };
+      expect(statusJson.needsBootstrap).toBe(true);
+      expect(statusJson.hasPasswordUsers).toBe(false);
+
+      // Bootstrap admin (sem senha padrão pré-existente)
+      const bootRes = await fetch(`${srv.baseUrl}/api/auth/bootstrap`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Administrador Geral',
+          login: 'admin.loja',
+          password: 'AdminPassword!1',
+        }),
+      });
+      expect(bootRes.status).toBe(201);
+      const bootJson = (await bootRes.json()) as {
+        token: string;
+        operator: { id: string; login: string; role: string };
+      };
+      expect(bootJson.token).toBeTruthy();
+      expect(bootJson.operator.login).toBe('admin.loja');
+      expect(bootJson.operator.role).toBe('admin');
+
+      // Bootstrap duplicado -> 409
+      const dupBoot = await fetch(`${srv.baseUrl}/api/auth/bootstrap`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Outro',
+          login: 'outro',
+          password: 'Password123',
+        }),
+      });
+      expect(dupBoot.status).toBe(409);
+
+      // Sem autenticação após existir usuário com senha -> /api/products bloqueado com 401
+      const unauthProd = await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Teste', salePriceCents: 1000, stock: 1 }),
+      });
+      expect(unauthProd.status).toBe(401);
+
+      // Admin cria operadora caixa restrita com senha
+      const createCashier = await fetch(`${srv.baseUrl}/api/operators`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bootJson.token}`,
+        },
+        body: JSON.stringify({
+          id: 'op_caixa_sec',
+          name: 'Juliana Caixa',
+          login: 'juliana.caixa',
+          password: 'CaixaPassword!1',
+          role: 'cashier',
+          canManageProducts: false,
+          canAuthorizeCredit: false,
+          canSell: true,
+        }),
+      });
+      expect(createCashier.status).toBe(201);
+
+      // 5 tentativas erradas bloqueiam usuário na 5ª e retornam 429 na 5ª e 6ª
+      for (let i = 0; i < 4; i++) {
+        const bad = await fetch(`${srv.baseUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ login: 'juliana.caixa', password: 'WrongPassword' }),
+        });
+        expect(bad.status).toBe(401);
+      }
+      const fifth = await fetch(`${srv.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ login: 'juliana.caixa', password: 'WrongPassword' }),
+      });
+      expect(fifth.status).toBe(429);
+
+      const locked = await fetch(`${srv.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ login: 'juliana.caixa', password: 'CaixaPassword!1' }),
+      });
+      expect(locked.status).toBe(429);
+
+      // Admin redefine senha e desbloqueia
+      const resetRes = await fetch(`${srv.baseUrl}/api/operators/op_caixa_sec/reset-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bootJson.token}`,
+        },
+        body: JSON.stringify({
+          newPassword: 'NewCaixaPassword!2',
+          reason: 'Desbloqueio de caixa',
+        }),
+      });
+      expect(resetRes.status).toBe(200);
+
+      // Login da operadora funciona
+      const cashierLogin = await fetch(`${srv.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ login: 'juliana.caixa', password: 'NewCaixaPassword!2' }),
+      });
+      expect(cashierLogin.status).toBe(200);
+      const { token: cashierToken } = (await cashierLogin.json()) as { token: string };
+
+      // Operadora tenta criar produto sem permissão -> 403 e grava auditoria com outcome='denied'
+      const forbiddenRes = await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cashierToken}`,
+        },
+        body: JSON.stringify({ name: 'Produto Proibido', salePriceCents: 1500, stock: 5 }),
+      });
+      expect(forbiddenRes.status).toBe(403);
+
+      // Troca própria senha + logout invalida token
+      const chgPwd = await fetch(`${srv.baseUrl}/api/auth/change-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cashierToken}`,
+        },
+        body: JSON.stringify({
+          currentPassword: 'NewCaixaPassword!2',
+          newPassword: 'UpdatedPassword!3',
+        }),
+      });
+      expect(chgPwd.status).toBe(200);
+
+      await fetch(`${srv.baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cashierToken}` },
+      });
+      const meAfterLogout = await fetch(`${srv.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${cashierToken}` },
+      });
+      expect(meAfterLogout.status).toBe(401);
+
+      const meAnon = await fetch(`${srv.baseUrl}/api/auth/me`);
+      expect(meAnon.status).toBe(401);
+
+      // Verifica trilha de auditoria com outcome='denied'
+      const auditRes = await fetch(
+        `${srv.baseUrl}/api/operators/audit-logs?outcome=denied`,
+        { headers: { Authorization: `Bearer ${bootJson.token}` } }
+      );
+      expect(auditRes.status).toBe(200);
+      const auditJson = (await auditRes.json()) as {
+        logs: { action: string; outcome: string; module: string }[];
+      };
+      expect(auditJson.logs.some((l) => l.outcome === 'denied')).toBe(true);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('38. Clientes PF/PJ, validação CPF/CNPJ, paginação/ordenação, CRM completo e logs de limite', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      // CPF inválido rejeitado com 400
+      const badCpf = await fetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          personType: 'pf',
+          name: 'CPF Inválido',
+          document: '111.111.111-11',
+          creditLimitCents: 10000,
+        }),
+      });
+      expect(badCpf.status).toBe(400);
+
+      // PF válido com endereço estruturado
+      const pfRes = await fetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'cust_pf_1',
+          personType: 'pf',
+          name: 'Ana Paula Costa',
+          document: '52998224725',
+          phone: '11999998888',
+          addressZip: '01310-100',
+          addressStreet: 'Av. Paulista',
+          addressNumber: '1000',
+          addressNeighborhood: 'Bela Vista',
+          addressCity: 'São Paulo',
+          addressState: 'SP',
+          creditLimitCents: 30000,
+        }),
+      });
+      expect(pfRes.status).toBe(201);
+
+      // PJ válido
+      const pjRes = await fetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'cust_pj_1',
+          personType: 'pj',
+          name: 'Mercado Alfa Ltda',
+          tradeName: 'Mercado Alfa',
+          document: '11222333000181',
+          creditLimitCents: 100000,
+        }),
+      });
+      expect(pjRes.status).toBe(201);
+
+      // Paginação + filtro personType=pj
+      const pageRes = await fetch(
+        `${srv.baseUrl}/api/customers?personType=pj&page=1&pageSize=10&sortBy=name&sortDir=asc`
+      );
+      expect(pageRes.status).toBe(200);
+      const pageJson = (await pageRes.json()) as {
+        customers: { id: string; personType: string }[];
+        pagination: { total: number; page: number };
+      };
+      expect(pageJson.pagination.total).toBe(1);
+      expect(pageJson.customers[0].id).toBe('cust_pj_1');
+
+      // Alteração de limite com motivo registra log
+      const limRes = await fetch(`${srv.baseUrl}/api/customers/cust_pf_1/credit-limit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          creditLimitCents: 60000,
+          reason: 'Aumento aprovado após análise cadastral',
+        }),
+      });
+      expect(limRes.status).toBe(200);
+
+      // Interação CRM
+      const interRes = await fetch(`${srv.baseUrl}/api/customers/cust_pf_1/interactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          interactionType: 'whatsapp',
+          summary: 'Enviado catálogo promocional de verão',
+          details: 'Cliente demonstrou interesse em bebidas',
+        }),
+      });
+      expect(interRes.status).toBe(201);
+
+      // Produto + Venda vinculada
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_crm_1',
+          name: 'Kit Chá Verde',
+          salePriceCents: 4500,
+          stock: 10,
+        }),
+      });
+      await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_pf_1',
+          items: [{ productId: 'prod_crm_1', qty: 2 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+
+      const crmRes = await fetch(`${srv.baseUrl}/api/customers/cust_pf_1/crm`);
+      expect(crmRes.status).toBe(200);
+      const crm = (await crmRes.json()) as {
+        classification: string;
+        kpis: { totalSpentCents: number; nonCancelledSalesCount: number };
+        interactions: { summary: string }[];
+        creditLimitLogs: { previousLimitCents: number; newLimitCents: number }[];
+      };
+      expect(crm.kpis.totalSpentCents).toBe(9000);
+      expect(crm.kpis.nonCancelledSalesCount).toBe(1);
+      expect(crm.interactions.length).toBe(1);
+      expect(crm.creditLimitLogs[0].previousLimitCents).toBe(30000);
+      expect(crm.creditLimitLogs[0].newLimitCents).toBe(60000);
+
+      // Excluir cliente com histórico -> arquiva em vez de apagar
+      const delRes = await fetch(`${srv.baseUrl}/api/customers/cust_pf_1`, {
+        method: 'DELETE',
+        headers: { 'x-operator-id': 'op_admin' },
+      });
+      expect(delRes.status).toBe(200);
+      const delJson = (await delRes.json()) as { archived: boolean; physicallyDeleted: boolean };
+      expect(delJson.archived).toBe(true);
+      expect(delJson.physicallyDeleted).toBe(false);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('39. Crediário avançado: pagamento dividido, entrada + parcelas customizadas, override de limite, juros/multa/desconto, estorno, renegociação e relatório', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_fin_adv',
+          name: 'Cafeteira Express',
+          salePriceCents: 10000,
+          stock: 20,
+        }),
+      });
+      await fetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'cust_adv_1',
+          name: 'Roberto Lima',
+          document: '52998224725',
+          creditLimitCents: 15000,
+        }),
+      });
+
+      // Venda com pagamento dividido (split) sem crediário: 6000 Dinheiro + 4000 Pix = 10000
+      const splitSaleRes = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_adv_1',
+          items: [{ productId: 'prod_fin_adv', qty: 1 }],
+          paymentMethod: 'Dinheiro',
+          payments: [
+            { method: 'Dinheiro', amountCents: 6000 },
+            { method: 'Pix', amountCents: 4000 },
+          ],
+        }),
+      });
+      expect(splitSaleRes.status).toBe(201);
+      const splitSale = (await splitSaleRes.json()) as {
+        sale: { payments: { method: string; amountCents: number }[] };
+      };
+      expect(splitSale.sale.payments.length).toBe(2);
+
+      // Crediário acima do limite (20000 total - 5000 entrada = 15000 financiado + 0 aberto... vamos comprar 2x=20000 sem entrada -> excede 15000)
+      // Operador caixa sem permissão de override -> 403/409
+      const unauthOverride = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_cashier' },
+        body: JSON.stringify({
+          customerId: 'cust_adv_1',
+          items: [{ productId: 'prod_fin_adv', qty: 2 }],
+          paymentMethod: 'Crediário',
+          allowCreditLimitOverride: true,
+          creditOverrideReason: 'Tentativa sem autorização',
+        }),
+      });
+      expect([403, 409]).toContain(unauthOverride.status);
+
+      // Admin autoriza override com entrada de 5000 + parcelas customizadas (9000 e 6000 = 15000? Espera: 25000 - 5000 = 20000 > 15000)
+      // Vamos usar qty: 3 -> 30000 total, 5000 entrada Pix, 25000 financiado em [15000, 10000]
+      const credSaleRes = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_adv_1',
+          items: [{ productId: 'prod_fin_adv', qty: 3 }],
+          paymentMethod: 'Crediário',
+          downPaymentCents: 5000,
+          downPaymentMethod: 'Pix',
+          creditInstallments: [
+            { dueDate: '2026-11-10', amountCents: 15000 },
+            { dueDate: '2026-12-10', amountCents: 10000 },
+          ],
+          allowCreditLimitOverride: true,
+          creditOverrideReason: 'Cliente antigo aprovado pelo gerente',
+        }),
+      });
+      expect(credSaleRes.status).toBe(201);
+
+      const recsRes = await fetch(
+        `${srv.baseUrl}/api/customers/receivables/list?customerId=cust_adv_1`
+      );
+      const { receivables } = (await recsRes.json()) as {
+        receivables: { id: string; originalAmountCents: number; status: string }[];
+      };
+      expect(receivables.length).toBe(2);
+      expect(receivables[0].originalAmountCents).toBe(15000);
+      expect(receivables[1].originalAmountCents).toBe(10000);
+
+      // Pagamento com principal 15000 + juros 300 + multa 200 - desconto 100 = 15400
+      const payRes = await fetch(
+        `${srv.baseUrl}/api/customers/receivables/${receivables[0].id}/payments`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+          body: JSON.stringify({
+            amountCents: 15400,
+            principalCents: 15000,
+            interestCents: 300,
+            fineCents: 200,
+            discountCents: 100,
+            method: 'Pix',
+          }),
+        }
+      );
+      expect(payRes.status).toBe(201);
+      const payJson = (await payRes.json()) as {
+        paymentId: string;
+        receivable: { status: string; remainingCents: number };
+      };
+      expect(payJson.receivable.status).toBe('paid');
+      expect(payJson.receivable.remainingCents).toBe(0);
+
+      // Estorno do pagamento restaura saldo devedor para 15000
+      const revRes = await fetch(
+        `${srv.baseUrl}/api/customers/receivables/payments/${payJson.paymentId}/reverse`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+          body: JSON.stringify({ reason: 'Pix devolvido pelo banco' }),
+        }
+      );
+      expect(revRes.status).toBe(201);
+      const revJson = (await revRes.json()) as {
+        receivable: { remainingCents: number; status: string };
+      };
+      expect(revJson.receivable.remainingCents).toBe(15000);
+
+      // Renegociação das 2 parcelas (25000 - 1000 desconto + 2000 juros = 26000) em 2x
+      const renegRes = await fetch(
+        `${srv.baseUrl}/api/customers/cust_adv_1/receivables/renegotiate`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+          body: JSON.stringify({
+            receivableIds: [receivables[0].id, receivables[1].id],
+            discountCents: 1000,
+            interestCents: 2000,
+            installmentsCount: 2,
+            firstDueDate: '2027-01-15',
+            intervalDays: 30,
+            reason: 'Acordo de parcelamento',
+          }),
+        }
+      );
+      expect(renegRes.status).toBe(201);
+      const renegJson = (await renegRes.json()) as {
+        newReceivables: { originalAmountCents: number }[];
+      };
+      expect(renegJson.newReceivables.length).toBe(2);
+      expect(
+        renegJson.newReceivables.reduce((s, r) => s + r.originalAmountCents, 0)
+      ).toBe(26000);
+
+      const repRes = await fetch(
+        `${srv.baseUrl}/api/customers/receivables/report?customerId=cust_adv_1`
+      );
+      expect(repRes.status).toBe(200);
+      const repJson = (await repRes.json()) as {
+        summary: { openCount: number; openCents: number; reversedInPeriodCents: number };
+      };
+      expect(repJson.summary.openCount).toBe(2);
+      expect(repJson.summary.openCents).toBe(26000);
+      expect(repJson.summary.reversedInPeriodCents).toBe(15400);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('40. Metas comerciais, comissões, estorno em devolução/cancelamento e aprovação/pagamento no financeiro', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const monthEndIso = `${todayIso.slice(0, 7)}-28`;
+
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_meta_1',
+          name: 'Teclado Mecânico',
+          category: 'Eletrônicos',
+          salePriceCents: 20000,
+          stock: 10,
+        }),
+      });
+
+      // Criar meta da loja e meta individual
+      const goalRes = await fetch(`${srv.baseUrl}/api/goals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          title: 'Meta Diária Vendas',
+          goalType: 'operator',
+          operatorId: 'op_admin',
+          periodType: 'custom',
+          startsAt: todayIso,
+          endsAt: monthEndIso >= todayIso ? monthEndIso : todayIso,
+          targetCents: 30000,
+        }),
+      });
+      expect(goalRes.status).toBe(201);
+
+      // Regra de comissão 10% para op_admin
+      const ruleRes = await fetch(`${srv.baseUrl}/api/commissions/rules`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          name: 'Comissão Vendedor 10%',
+          scope: 'operator',
+          operatorId: 'op_admin',
+          ratePercent: 10,
+          priority: 100,
+        }),
+      });
+      expect(ruleRes.status).toBe(201);
+
+      // Venda 1: 2x 20000 = 40000 -> comissão 4000
+      const sale1Res = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_meta_1', qty: 2 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(sale1Res.status).toBe(201);
+      const { sale: sale1 } = (await sale1Res.json()) as {
+        sale: { id: string; items: { id: string }[] };
+      };
+
+      // Devolução parcial de 1 unidade (50%) -> estorna metade da comissão (2000)
+      const retRes = await fetch(`${srv.baseUrl}/api/sales/${sale1.id}/returns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          returnType: 'partial',
+          reason: 'Cliente devolveu 1 unidade',
+          responsible: 'Admin',
+          refundMethod: 'pix',
+          items: [{ saleItemId: sale1.items[0].id, qty: 1, destination: 'restock' }],
+        }),
+      });
+      expect(retRes.status).toBe(201);
+
+      // Venda 2: 1x 20000 = 20000 -> comissão 2000 -> aprovar e pagar -> gera lançamento financeiro
+      const sale2Res = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_meta_1', qty: 1 }],
+          paymentMethod: 'Dinheiro',
+        }),
+      });
+      expect(sale2Res.status).toBe(201);
+      const { sale: sale2 } = (await sale2Res.json()) as { sale: { id: string } };
+
+      const commRes = await fetch(`${srv.baseUrl}/api/commissions`);
+      const { commissions } = (await commRes.json()) as {
+        commissions: {
+          id: string;
+          saleId: string;
+          commissionCents: number;
+          reversedCents: number;
+          netCommissionCents: number;
+          status: string;
+        }[];
+      };
+      const c1 = commissions.find((c) => c.saleId === sale1.id)!;
+      const c2 = commissions.find((c) => c.saleId === sale2.id)!;
+      expect(c1.commissionCents).toBe(4000);
+      expect(c1.reversedCents).toBe(2000);
+      expect(c1.netCommissionCents).toBe(2000);
+
+      // Aprova e paga c2
+      const appRes = await fetch(`${srv.baseUrl}/api/commissions/${c2.id}/approve`, {
+        method: 'POST',
+        headers: { 'x-operator-id': 'op_admin' },
+      });
+      expect(appRes.status).toBe(200);
+      const payRes = await fetch(`${srv.baseUrl}/api/commissions/${c2.id}/pay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({ paymentMethod: 'Pix', note: 'Pagamento semanal' }),
+      });
+      expect(payRes.status).toBe(200);
+      const paidComm = (await payRes.json()) as {
+        commission: { status: string; financialEntryId: string | null };
+      };
+      expect(paidComm.commission.status).toBe('paid');
+      expect(paidComm.commission.financialEntryId).toBeTruthy();
+
+      // Ranking e progresso da meta
+      const rankRes = await fetch(`${srv.baseUrl}/api/goals/ranking`);
+      const { ranking } = (await rankRes.json()) as {
+        ranking: { operatorId: string; netTotalCents: number }[];
+      };
+      expect(ranking.find((r) => r.operatorId === 'op_admin')?.netTotalCents).toBe(40000);
+
+      const goalsGet = await fetch(`${srv.baseUrl}/api/goals`);
+      const { goals } = (await goalsGet.json()) as {
+        goals: { achievedCents: number; status: string }[];
+      };
+      expect(goals[0].achievedCents).toBe(40000);
+      expect(goals[0].status).toBe('achieved');
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('41. Promoções com limite por cliente e bloqueio de combinação manual, combos com validade expirada e imagem em produto', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      const sampleImg = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+      // Produto normal com imagem
+      const pRes = await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_img_1',
+          name: 'Suco Natural',
+          salePriceCents: 1000,
+          stock: 20,
+          imageDataUrl: sampleImg,
+        }),
+      });
+      expect(pRes.status).toBe(201);
+      const pJson = (await pRes.json()) as { product: { imageDataUrl: string } };
+      expect(pJson.product.imageDataUrl).toBe(sampleImg);
+
+      // Combo com validade expirada
+      const comboRes = await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'combo_exp_1',
+          name: 'Combo Vencido',
+          salePriceCents: 1800,
+          isKit: true,
+          stock: 0,
+          comboValidFrom: '2024-01-01',
+          comboValidTo: '2024-12-31',
+          kitComponents: [{ componentProductId: 'prod_img_1', qty: 2 }],
+        }),
+      });
+      expect(comboRes.status).toBe(201);
+
+      const buyExpCombo = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ productId: 'combo_exp_1', qty: 1 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(buyExpCombo.status).toBe(409);
+
+      // Cliente + promoção com limitPerCustomer = 1 e allowManualCombine = false
+      await fetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'cust_promo_lim', name: 'Cliente Promo', creditLimitCents: 0 }),
+      });
+
+      const promoRes = await fetch(`${srv.baseUrl}/api/promotions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          name: '10% 1ª Compra',
+          promoType: 'percent',
+          scope: 'all',
+          discountPercent: 10,
+          limitPerCustomer: 1,
+          allowManualCombine: false,
+        }),
+      });
+      expect(promoRes.status).toBe(201);
+
+      // Avaliação para cliente com desconto manual -> bloqueia desconto manual
+      const evalRes = await fetch(`${srv.baseUrl}/api/promotions/evaluate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_img_1', qty: 2 }],
+          manualDiscountPercent: 5,
+          customerId: 'cust_promo_lim',
+        }),
+      });
+      const { evaluation } = (await evalRes.json()) as {
+        evaluation: {
+          promotionDiscountCents: number;
+          manualDiscountCents: number;
+          manualDiscountBlocked: boolean;
+        };
+      };
+      expect(evaluation.promotionDiscountCents).toBe(200);
+      expect(evaluation.manualDiscountCents).toBe(0);
+      expect(evaluation.manualDiscountBlocked).toBe(true);
+
+      // 1ª compra aplica promoção; 2ª compra para mesmo cliente pula por atingir limitPerCustomer
+      const s1 = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerId: 'cust_promo_lim',
+          items: [{ productId: 'prod_img_1', qty: 1 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      const s1Json = (await s1.json()) as { sale: { totalCents: number } };
+      expect(s1Json.sale.totalCents).toBe(900);
+
+      const s2 = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerId: 'cust_promo_lim',
+          items: [{ productId: 'prod_img_1', qty: 1 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      const s2Json = (await s2.json()) as { sale: { totalCents: number } };
+      expect(s2Json.sale.totalCents).toBe(1000);
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('42. Lotes (bloqueio vencido + override, ajuste/perda, compra criando lote) e Inventário (recontagens + relatório de divergências)', async () => {
+    const ctx = await createDatabase(':memory:');
+    const srv = await startTestServer(ctx);
+
+    try {
+      const yesterdayIso = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+
+      await fetch(`${srv.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_batch_sec',
+          name: 'Queijo Minas',
+          costPriceCents: 1500,
+          salePriceCents: 2500,
+          stock: 10,
+          trackBatches: true,
+        }),
+      });
+
+      const bRes = await fetch(`${srv.baseUrl}/api/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          productId: 'prod_batch_sec',
+          batchNumber: 'Q-VENC-01',
+          qty: 10,
+          unitCostCents: 1500,
+          expiryDate: yesterdayIso,
+        }),
+      });
+      const { batch } = (await bRes.json()) as { batch: { id: string } };
+
+      // Venda sem override -> 409 EXPIRED_BATCH_SALE
+      const blockedSale = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_batch_sec', qty: 2 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      expect(blockedSale.status).toBe(409);
+
+      // Operador caixa sem permissão canSellExpiredBatch -> 403
+      const caixaOverride = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_cashier' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_batch_sec', qty: 2 }],
+          paymentMethod: 'Pix',
+          allowExpiredBatchOverride: true,
+          expiredBatchReason: 'Promoção de última hora',
+        }),
+      });
+      expect(caixaOverride.status).toBe(403);
+
+      // Admin autoriza venda de lote vencido com motivo
+      const allowedSale = await fetch(`${srv.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_batch_sec', qty: 2 }],
+          paymentMethod: 'Pix',
+          allowExpiredBatchOverride: true,
+          expiredBatchReason: 'Liberação gerente validade próxima',
+        }),
+      });
+      expect(allowedSale.status).toBe(201);
+
+      // Ajuste de perda no lote (-3 unidades) e histórico de batch_movements
+      const adjRes = await fetch(`${srv.baseUrl}/api/batches/${batch.id}/adjust`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          movementType: 'loss',
+          qty: 3,
+          direction: 'out',
+          reason: 'Descarte por vencimento',
+        }),
+      });
+      expect(adjRes.status).toBe(200);
+
+      const movsRes = await fetch(`${srv.baseUrl}/api/batches/${batch.id}/movements`);
+      const { movements } = (await movsRes.json()) as {
+        movements: { movementType: string; qtyDelta: number }[];
+      };
+      expect(movements.some((m) => m.movementType === 'loss' && m.qtyDelta === -3)).toBe(true);
+
+      // Inventário: múltiplas recontagens e relatório de divergências
+      const invRes = await fetch(`${srv.baseUrl}/api/inventories`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          title: 'Inventário Laticínios',
+          scope: 'selected',
+          productIds: ['prod_batch_sec'],
+          openedBy: 'Admin',
+        }),
+      });
+      const { inventoryCount } = (await invRes.json()) as { inventoryCount: { id: string } };
+
+      await fetch(`${srv.baseUrl}/api/inventories/${inventoryCount.id}/items`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          responsible: 'Conferente 1',
+          items: [{ productId: 'prod_batch_sec', countedStock: 4, reason: '1ª contagem' }],
+        }),
+      });
+      const recountRes = await fetch(
+        `${srv.baseUrl}/api/inventories/${inventoryCount.id}/items`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            responsible: 'Conferente 2',
+            items: [{ productId: 'prod_batch_sec', countedStock: 3, reason: 'Recontagem final' }],
+          }),
+        }
+      );
+      const { inventoryCount: updatedInv } = (await recountRes.json()) as {
+        inventoryCount: { items: { recounts: unknown[] }[] };
+      };
+      expect(updatedInv.items[0].recounts.length).toBe(2);
+
+      const divRepRes = await fetch(
+        `${srv.baseUrl}/api/inventories/${inventoryCount.id}/divergence-report`
+      );
+      expect(divRepRes.status).toBe(200);
+      const divRep = (await divRepRes.json()) as {
+        summary: { divergentItemsCount: number; shortageUnits: number; netCostImpactCents: number };
+      };
+      expect(divRep.summary.divergentItemsCount).toBe(1);
+      expect(divRep.summary.shortageUnits).toBe(2); // sistema tinha 5 (10 - 2 - 3), contado 3
+      expect(divRep.summary.netCostImpactCents).toBe(-3000); // -2 * 1500
+    } finally {
+      await srv.close();
+      await ctx.close();
+    }
+  });
+
+  it('43. Pós-venda (avaria sem repor), cancelamento Crediário limitado ao valor pago, comunicado escopado e backup/restauração 0007', async () => {
+    const ctx1 = await createDatabase(':memory:');
+    const srv1 = await startTestServer(ctx1);
+    let backupPayload: unknown = null;
+
+    try {
+      await fetch(`${srv1.baseUrl}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prod_post_0007',
+          name: 'Garrafa Térmica',
+          salePriceCents: 10000,
+          stock: 10,
+        }),
+      });
+      await fetch(`${srv1.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'cust_post_0007',
+          name: 'Marcos Silva',
+          creditLimitCents: 50000,
+        }),
+      });
+
+      // Venda Pix de 2 unidades (estoque vai de 10 para 8), devolução de 1 com destination='damage' -> estoque segue 8
+      const sPix = await fetch(`${srv1.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          items: [{ productId: 'prod_post_0007', qty: 2 }],
+          paymentMethod: 'Pix',
+        }),
+      });
+      const { sale: pixSale } = (await sPix.json()) as {
+        sale: { id: string; items: { id: string }[] };
+      };
+
+      const dmgReturn = await fetch(`${srv1.baseUrl}/api/sales/${pixSale.id}/returns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          returnType: 'partial',
+          reason: 'Produto chegou quebrado',
+          responsible: 'Admin',
+          refundMethod: 'pix',
+          items: [{ saleItemId: pixSale.items[0].id, qty: 1, destination: 'damage' }],
+        }),
+      });
+      expect(dmgReturn.status).toBe(201);
+
+      const prodAfterDmg = (await (
+        await fetch(`${srv1.baseUrl}/api/products/prod_post_0007`)
+      ).json()) as { product: { stock: number } };
+      expect(prodAfterDmg.product.stock).toBe(8);
+
+      // Venda Crediário de 1 unidade (10000) com entrada 3000 -> cancelamento só permite estorno até 3000 e cancela parcela restante
+      const sCred = await fetch(`${srv1.baseUrl}/api/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          customerId: 'cust_post_0007',
+          items: [{ productId: 'prod_post_0007', qty: 1 }],
+          paymentMethod: 'Crediário',
+          downPaymentCents: 3000,
+          downPaymentMethod: 'Dinheiro',
+        }),
+      });
+      const { sale: credSale } = (await sCred.json()) as { sale: { id: string } };
+
+      const cancelCred = await fetch(`${srv1.baseUrl}/api/sales/${credSale.id}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          reason: 'Desistência no ato',
+          refundMethod: 'cash',
+          restock: true,
+        }),
+      });
+      expect(cancelCred.status).toBe(200);
+      const cancelJson = (await cancelCred.json()) as {
+        cancellation: { refundAmountCents: number };
+      };
+      expect(cancelJson.cancellation.refundAmountCents).toBe(3000);
+
+      // Comunicado manual direcionado a op_cashier
+      const annRes = await fetch(`${srv1.baseUrl}/api/notifications/announcements`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          title: 'Troca de Turno',
+          message: 'Conferir troco antes de encerrar caixa.',
+          severity: 'warning',
+          targetOperatorId: 'op_cashier',
+        }),
+      });
+      expect(annRes.status).toBe(201);
+
+      // Meta para testar exportação/restauração 0007
+      await fetch(`${srv1.baseUrl}/api/goals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-operator-id': 'op_admin' },
+        body: JSON.stringify({
+          title: 'Meta Backup 0007',
+          goalType: 'store',
+          periodType: 'monthly',
+          startsAt: '2026-12-01',
+          endsAt: '2026-12-31',
+          targetCents: 100000,
+        }),
+      });
+
+      const expRes = await fetch(`${srv1.baseUrl}/api/backup/export`);
+      expect(expRes.status).toBe(200);
+      backupPayload = await expRes.json();
+    } finally {
+      await srv1.close();
+      await ctx1.close();
+    }
+
+    // Restaura em novo banco e confere tabelas 0007 preservadas
+    const dbDir = makeTempDbDir();
+    const ctx2 = await createDatabase(dbDir);
+    const srv2 = await startTestServer(ctx2);
+    try {
+      const resRestore = await fetch(`${srv2.baseUrl}/api/backup/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true, backup: backupPayload }),
+      });
+      expect(resRestore.status).toBe(200);
+
+      const goalsRes = await fetch(`${srv2.baseUrl}/api/goals`);
+      const { goals } = (await goalsRes.json()) as { goals: { title: string }[] };
+      expect(goals.some((g) => g.title === 'Meta Backup 0007')).toBe(true);
+    } finally {
+      await srv2.close();
+      await ctx2.close();
+    }
+  });
+});
+
+
 
 
 

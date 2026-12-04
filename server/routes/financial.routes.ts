@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { requirePermission } from '../middleware/auth';
 import {
   createFinancialEntry,
   getCashFlowReport,
@@ -15,6 +16,7 @@ import {
 
 export function createFinancialRouter(ctx: DatabaseContext): Router {
   const router = Router();
+  router.use(requirePermission(ctx, 'canViewFinancialReports'));
 
   router.get('/entries', async (req, res, next) => {
     try {

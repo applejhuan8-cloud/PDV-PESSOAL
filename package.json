@@ -4,9 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx scripts/dev.ts",
-    "build": "vite build",
-    "start": "NODE_ENV=production tsx server/index.ts",
+    "dev": "tsx server.ts",
+    "build": "vite build && esbuild server/runtime.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs",
+    "start": "NODE_ENV=production node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",

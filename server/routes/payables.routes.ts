@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { requirePermission } from '../middleware/auth';
 import {
   createStandalonePayable,
   getPayableById,
@@ -15,6 +16,7 @@ import {
 
 export function createPayablesRouter(ctx: DatabaseContext): Router {
   const router = Router();
+  router.use(requirePermission(ctx, 'canViewFinancialReports'));
 
   // Register static /summary route before /:id
   router.get('/summary', async (req, res, next) => {

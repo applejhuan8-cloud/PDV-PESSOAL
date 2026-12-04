@@ -1,4 +1,4 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import type { DatabaseContext } from '../db';
 import {
   accountsPayable,
@@ -6,6 +6,8 @@ import {
   financialEntries,
   payablePayments,
   payments,
+  saleCancellations,
+  saleReturns,
   sales,
   suppliers,
 } from '../db/schema';
@@ -362,7 +364,7 @@ export async function listIntegratedRevenues(
     ctx.db
       .select()
       .from(sales)
-      .where(eq(sales.status, 'completed'))
+      .where(inArray(sales.status, ['completed', 'partially_returned', 'returned']))
       .orderBy(desc(sales.soldAt)),
     ctx.db
       .select()
@@ -381,17 +383,18 @@ export async function listIntegratedRevenues(
     const compDate = toLocalIsoDate(s.soldAt);
     if (compDate < range.startDate || compDate > range.endDate) continue;
 
+    const netSaleCents = Math.max(0, s.totalCents - s.returnedCents);
     const isCredit = s.paymentMethod === 'Cartão Crédito';
-    salesCents += s.totalCents;
-    if (isCredit) creditPendingSettlementCents += s.totalCents;
+    salesCents += netSaleCents;
+    if (isCredit) creditPendingSettlementCents += netSaleCents;
 
     items.push({
       id: s.id,
       source: 'sale',
       category: 'Venda PDV',
-      description: `Venda ${s.id}`,
-      amountCents: s.totalCents,
-      amount: centsToReais(s.totalCents),
+      description: `Venda ${s.saleNumber ? `#${s.saleNumber}` : s.id}`,
+      amountCents: netSaleCents,
+      amount: centsToReais(netSaleCents),
       competenceDate: compDate,
       settlementDate: isCredit ? null : compDate,
       paymentMethod: s.paymentMethod,
@@ -626,35 +629,45 @@ export async function getCashFlowReport(
   });
   const todayIso = toLocalIsoDate(new Date());
 
-  const [saleRows, paymentRows, entryRows, payableRows, payablePayRows, cashMovRows] =
-    await Promise.all([
-      ctx.db
-        .select({
-          id: sales.id,
-          soldAt: sales.soldAt,
-          totalCents: sales.totalCents,
-          status: sales.status,
-        })
-        .from(sales)
-        .where(eq(sales.status, 'completed')),
-      ctx.db
-        .select({
-          saleId: payments.saleId,
-          method: payments.method,
-          amountCents: payments.amountCents,
-          paidAt: payments.paidAt,
-        })
-        .from(payments),
-      ctx.db.select().from(financialEntries),
-      ctx.db.select().from(accountsPayable),
-      ctx.db
-        .select()
-        .from(payablePayments)
-        .where(eq(payablePayments.entryType, 'payment')),
-      ctx.db.select().from(cashMovements),
-    ]);
+  const [
+    saleRows,
+    paymentRows,
+    entryRows,
+    payableRows,
+    payablePayRows,
+    cashMovRows,
+    saleReturnRows,
+    saleCancelRows,
+  ] = await Promise.all([
+    ctx.db
+      .select({
+        id: sales.id,
+        soldAt: sales.soldAt,
+        totalCents: sales.totalCents,
+        returnedCents: sales.returnedCents,
+        status: sales.status,
+      })
+      .from(sales),
+    ctx.db
+      .select({
+        saleId: payments.saleId,
+        method: payments.method,
+        amountCents: payments.amountCents,
+        paidAt: payments.paidAt,
+      })
+      .from(payments),
+    ctx.db.select().from(financialEntries),
+    ctx.db.select().from(accountsPayable),
+    ctx.db
+      .select()
+      .from(payablePayments)
+      .where(eq(payablePayments.entryType, 'payment')),
+    ctx.db.select().from(cashMovements),
+    ctx.db.select().from(saleReturns),
+    ctx.db.select().from(saleCancellations),
+  ]);
 
-  const completedSaleIds = new Set(saleRows.map((s) => s.id));
+  const validSaleIds = new Set(saleRows.map((s) => s.id));
   const saleDateMap = new Map<string, string>();
   for (const s of saleRows) {
     saleDateMap.set(s.id, toLocalIsoDate(s.soldAt));
@@ -691,16 +704,20 @@ export async function getCashFlowReport(
   let accrualPendingOperationalExpensesCents = 0;
   let openPayablesDueInPeriodCents = 0;
 
-  // 1. Sales (Accrual = all completed sales by soldAt; Cash = Dinheiro/Pix/Débito settled immediately, Crédito flagged pending)
+  // 1. Sales (Accrual = non-cancelled sales net of returns; Cash = Dinheiro/Pix/Débito settled immediately, Crédito pending; Crediário/Crédito Cliente/Troca settled separately)
   for (const s of saleRows) {
+    if (s.status === 'cancelled') continue;
     const iso = toLocalIsoDate(s.soldAt);
     if (iso >= range.startDate && iso <= range.endDate) {
-      accrualSalesRevenuesCents += s.totalCents;
+      accrualSalesRevenuesCents += Math.max(0, s.totalCents - s.returnedCents);
     }
   }
 
   for (const pay of paymentRows) {
-    if (!completedSaleIds.has(pay.saleId)) continue;
+    if (!validSaleIds.has(pay.saleId)) continue;
+    if (pay.method === 'Crediário' || pay.method === 'Crédito Cliente' || pay.method === 'Troca') {
+      continue;
+    }
     const iso = saleDateMap.get(pay.saleId) ?? toLocalIsoDate(pay.paidAt);
 
     if (pay.method === 'Cartão Crédito') {
@@ -718,12 +735,56 @@ export async function getCashFlowReport(
     }
   }
 
-  // 2. Financial entries (manual revenues/expenses + linked cash_movement expenses)
+  // Subtract post-sale cash/pix/debit refunds cleanly without double-counting
+  for (const sr of saleReturnRows) {
+    if (sr.refundAmountCents <= 0) continue;
+    const iso = toLocalIsoDate(sr.createdAt);
+    if (sr.refundMethod === 'credit_reversal') {
+      if (iso >= range.startDate && iso <= range.endDate) {
+        creditSalesPendingCents = Math.max(0, creditSalesPendingCents - sr.refundAmountCents);
+      }
+      continue;
+    }
+    if (sr.refundMethod === 'cash' || sr.refundMethod === 'pix' || sr.refundMethod === 'debit') {
+      if (iso < range.startDate) {
+        initialBalanceCents -= sr.refundAmountCents;
+      } else if (iso <= range.endDate) {
+        receivedSalesImmediateCents -= sr.refundAmountCents;
+        addDailyOutflow(iso, sr.refundAmountCents);
+      }
+    }
+  }
+
+  for (const sc of saleCancelRows) {
+    if (sc.refundAmountCents <= 0) continue;
+    const iso = toLocalIsoDate(sc.createdAt);
+    if (sc.refundMethod === 'credit_reversal') {
+      if (iso >= range.startDate && iso <= range.endDate) {
+        creditSalesPendingCents = Math.max(0, creditSalesPendingCents - sc.refundAmountCents);
+      }
+      continue;
+    }
+    if (sc.refundMethod === 'cash' || sc.refundMethod === 'pix' || sc.refundMethod === 'debit') {
+      if (iso < range.startDate) {
+        initialBalanceCents -= sc.refundAmountCents;
+      } else if (iso <= range.endDate) {
+        receivedSalesImmediateCents -= sc.refundAmountCents;
+        addDailyOutflow(iso, sc.refundAmountCents);
+      }
+    }
+  }
+
+  // 2. Financial entries (manual revenues/expenses + linked cash_movement expenses + receivable payments)
   for (const entry of entryRows) {
     if (entry.status === 'cancelled') continue;
 
     if (entry.entryType === 'revenue') {
-      if (entry.competenceDate >= range.startDate && entry.competenceDate <= range.endDate) {
+      // customer_receivable_payment settles crediário cash without inflating accrual revenue (which was counted at sale time)
+      if (
+        entry.originType !== 'customer_receivable_payment' &&
+        entry.competenceDate >= range.startDate &&
+        entry.competenceDate <= range.endDate
+      ) {
         accrualOtherRevenuesCents += entry.amountCents;
       }
       if (entry.status === 'paid' && entry.settlementDate) {
@@ -774,9 +835,9 @@ export async function getCashFlowReport(
   }
 
   // 4. Cash register transfers/adjustments (supply, bleed, withdrawal, adjustment)
-  // NOTE: 'expense' in cash_movements already generated a paid financial_entry (originType='cash_movement'), so skip 'expense' here to prevent double counting!
+  // Skip 'expense' (already in financial_entries) and 'refund' (already handled above via saleReturns/saleCancellations)
   for (const cm of cashMovRows) {
-    if (cm.movementType === 'expense') continue;
+    if (cm.movementType === 'expense' || cm.movementType === 'refund') continue;
     const iso = toLocalIsoDate(cm.occurredAt);
     if (iso < range.startDate) {
       initialBalanceCents += cm.direction === 'in' ? cm.amountCents : -cm.amountCents;

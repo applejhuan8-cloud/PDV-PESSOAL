@@ -44,6 +44,11 @@ export const products = pgTable(
     minStock: integer('min_stock').notNull().default(0),
     unit: text('unit').notNull().default('un'),
     active: boolean('active').notNull().default(true),
+    isKit: boolean('is_kit').notNull().default(false),
+    trackBatches: boolean('track_batches').notNull().default(false),
+    imageDataUrl: text('image_data_url'),
+    comboValidFrom: text('combo_valid_from'),
+    comboValidTo: text('combo_valid_to'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -86,6 +91,25 @@ export const sales = pgTable(
       onDelete: 'restrict',
       onUpdate: 'cascade',
     }),
+    saleNumber: integer('sale_number'),
+    customerId: text('customer_id').references(() => customers.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    customerName: text('customer_name'),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name'),
+    promotionDiscountCents: integer('promotion_discount_cents').notNull().default(0),
+    manualDiscountCents: integer('manual_discount_cents').notNull().default(0),
+    appliedPromotionsJson: jsonb('applied_promotions_json').notNull().default([]),
+    returnedCents: integer('returned_cents').notNull().default(0),
+    cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
+    cancelReason: text('cancel_reason'),
+    cancelledBy: text('cancelled_by'),
+    downPaymentCents: integer('down_payment_cents').notNull().default(0),
+    downPaymentMethod: text('down_payment_method'),
+    financedCents: integer('financed_cents').notNull().default(0),
+    creditIntervalDays: integer('credit_interval_days').notNull().default(30),
     idempotencyKey: text('idempotency_key'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -94,6 +118,8 @@ export const sales = pgTable(
     index('idx_sales_payment_method').on(table.paymentMethod),
     index('idx_sales_status').on(table.status),
     index('idx_sales_cash_session_id').on(table.cashSessionId),
+    index('idx_sales_customer_id').on(table.customerId),
+    index('idx_sales_sale_number').on(table.saleNumber),
     uniqueIndex('idx_sales_idempotency_key')
       .on(table.idempotencyKey)
       .where(sql`${table.idempotencyKey} IS NOT NULL`),
@@ -127,6 +153,9 @@ export const saleItems = pgTable(
     unitPriceCents: integer('unit_price_cents').notNull(),
     unitCostCents: integer('unit_cost_cents'),
     lineTotalCents: integer('line_total_cents').notNull(),
+    returnedQty: integer('returned_qty').notNull().default(0),
+    promotionDiscountCents: integer('promotion_discount_cents').notNull().default(0),
+    isKit: boolean('is_kit').notNull().default(false),
   },
   (table) => [
     index('idx_sale_items_sale_id').on(table.saleId),
@@ -138,6 +167,10 @@ export const saleItems = pgTable(
       sql`${table.unitCostCents} IS NULL OR ${table.unitCostCents} >= 0`
     ),
     check('chk_sale_items_line_total_nonneg', sql`${table.lineTotalCents} >= 0`),
+    check(
+      'chk_sale_items_returned_bounds',
+      sql`${table.returnedQty} >= 0 AND ${table.returnedQty} <= ${table.qty}`
+    ),
   ]
 );
 
@@ -590,6 +623,803 @@ export const schemaMigrations = pgTable('schema_migrations', {
   appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+// --- Stage 05 Tables: Operação Avançada, Pós-Venda, Promoções, Kits, Inventário, Lotes e Automação ---
+
+export const operators = pgTable(
+  'operators',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    role: text('role').notNull().default('cashier'),
+    pinCode: text('pin_code'),
+    login: text('login'),
+    passwordHash: text('password_hash'),
+    failedLoginAttempts: integer('failed_login_attempts').notNull().default(0),
+    lockedUntil: timestamp('locked_until', { withTimezone: true }),
+    lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
+    defaultCommissionPercent: numeric('default_commission_percent', { precision: 5, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    canCancelSale: boolean('can_cancel_sale').notNull().default(false),
+    canRefundSale: boolean('can_refund_sale').notNull().default(false),
+    canOverrideDiscount: boolean('can_override_discount').notNull().default(false),
+    maxDiscountPercent: numeric('max_discount_percent', { precision: 5, scale: 2 })
+      .notNull()
+      .default('10.00'),
+    canApproveInventory: boolean('can_approve_inventory').notNull().default(false),
+    canManagePromotions: boolean('can_manage_promotions').notNull().default(false),
+    canManageSettings: boolean('can_manage_settings').notNull().default(false),
+    canOpenCloseCash: boolean('can_open_close_cash').notNull().default(false),
+    canSell: boolean('can_sell').notNull().default(true),
+    canChangePrices: boolean('can_change_prices').notNull().default(false),
+    canViewCostsMargins: boolean('can_view_costs_margins').notNull().default(false),
+    canManageProducts: boolean('can_manage_products').notNull().default(false),
+    canAdjustStock: boolean('can_adjust_stock').notNull().default(false),
+    canManageCustomers: boolean('can_manage_customers').notNull().default(true),
+    canAuthorizeCredit: boolean('can_authorize_credit').notNull().default(false),
+    canReceivePayments: boolean('can_receive_payments').notNull().default(true),
+    canReversePayments: boolean('can_reverse_payments').notNull().default(false),
+    canViewFinancialReports: boolean('can_view_financial_reports').notNull().default(false),
+    canManageUsers: boolean('can_manage_users').notNull().default(false),
+    canViewAuditLogs: boolean('can_view_audit_logs').notNull().default(false),
+    canSellExpiredBatch: boolean('can_sell_expired_batch').notNull().default(false),
+    canManageGoals: boolean('can_manage_goals').notNull().default(false),
+    canApproveCommissions: boolean('can_approve_commissions').notNull().default(false),
+    canSendAnnouncements: boolean('can_send_announcements').notNull().default(false),
+    active: boolean('active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_operators_active').on(table.active),
+    uniqueIndex('idx_operators_login_unique')
+      .on(table.login)
+      .where(sql`${table.login} IS NOT NULL AND ${table.login} <> ''`),
+  ]
+);
+
+export const authSessions = pgTable(
+  'auth_sessions',
+  {
+    id: text('id').primaryKey(),
+    operatorId: text('operator_id')
+      .notNull()
+      .references(() => operators.id, { onDelete: 'cascade', onUpdate: 'cascade' }),
+    tokenHash: text('token_hash').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    userAgent: text('user_agent'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('idx_auth_sessions_token_hash').on(table.tokenHash),
+    index('idx_auth_sessions_operator_id').on(table.operatorId),
+  ]
+);
+
+export const customers = pgTable(
+  'customers',
+  {
+    id: text('id').primaryKey(),
+    personType: text('person_type').notNull().default('pf'),
+    name: text('name').notNull(),
+    tradeName: text('trade_name'),
+    document: text('document'),
+    birthDate: text('birth_date'),
+    phone: text('phone'),
+    whatsapp: text('whatsapp'),
+    email: text('email'),
+    address: text('address'),
+    addressZip: text('address_zip'),
+    addressStreet: text('address_street'),
+    addressNumber: text('address_number'),
+    addressComplement: text('address_complement'),
+    addressNeighborhood: text('address_neighborhood'),
+    addressCity: text('address_city'),
+    addressState: text('address_state'),
+    notes: text('notes'),
+    creditLimitCents: integer('credit_limit_cents').notNull().default(0),
+    storeCreditCents: integer('store_credit_cents').notNull().default(0),
+    active: boolean('active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_customers_name').on(table.name),
+    index('idx_customers_active').on(table.active),
+    uniqueIndex('idx_customers_document_unique')
+      .on(table.document)
+      .where(sql`${table.document} IS NOT NULL AND ${table.document} <> ''`),
+    check('chk_customers_credit_limit_nonneg', sql`${table.creditLimitCents} >= 0`),
+    check('chk_customers_store_credit_nonneg', sql`${table.storeCreditCents} >= 0`),
+    check('chk_customers_person_type', sql`${table.personType} IN ('pf', 'pj')`),
+  ]
+);
+
+export const customerInteractions = pgTable(
+  'customer_interactions',
+  {
+    id: text('id').primaryKey(),
+    customerId: text('customer_id')
+      .notNull()
+      .references(() => customers.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    interactionType: text('interaction_type').notNull().default('note'),
+    summary: text('summary').notNull(),
+    details: text('details'),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_customer_interactions_cust').on(table.customerId, table.createdAt)]
+);
+
+export const customerCreditLimitLogs = pgTable(
+  'customer_credit_limit_logs',
+  {
+    id: text('id').primaryKey(),
+    customerId: text('customer_id')
+      .notNull()
+      .references(() => customers.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    previousLimitCents: integer('previous_limit_cents').notNull(),
+    newLimitCents: integer('new_limit_cents').notNull(),
+    reason: text('reason').notNull(),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_cust_credit_limit_logs_cust').on(table.customerId, table.createdAt),
+    check('chk_cust_credit_log_prev', sql`${table.previousLimitCents} >= 0`),
+    check('chk_cust_credit_log_new', sql`${table.newLimitCents} >= 0`),
+  ]
+);
+
+export const customerCreditLedger = pgTable(
+  'customer_credit_ledger',
+  {
+    id: text('id').primaryKey(),
+    customerId: text('customer_id')
+      .notNull()
+      .references(() => customers.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    entryType: text('entry_type').notNull(),
+    amountCents: integer('amount_cents').notNull(),
+    balanceAfterCents: integer('balance_after_cents').notNull(),
+    referenceType: text('reference_type'),
+    referenceId: text('reference_id'),
+    note: text('note'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_customer_credit_ledger_cust').on(table.customerId),
+    check('chk_customer_credit_amount_pos', sql`${table.amountCents} > 0`),
+    check('chk_customer_credit_bal_nonneg', sql`${table.balanceAfterCents} >= 0`),
+  ]
+);
+
+export const customerReceivables = pgTable(
+  'customer_receivables',
+  {
+    id: text('id').primaryKey(),
+    saleId: text('sale_id').references(() => sales.id, {
+      onDelete: 'restrict',
+      onUpdate: 'cascade',
+    }),
+    customerId: text('customer_id')
+      .notNull()
+      .references(() => customers.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    installmentNumber: integer('installment_number').notNull().default(1),
+    totalInstallments: integer('total_installments').notNull().default(1),
+    description: text('description').notNull(),
+    dueDate: text('due_date').notNull(),
+    originalAmountCents: integer('original_amount_cents').notNull(),
+    paidAmountCents: integer('paid_amount_cents').notNull().default(0),
+    status: text('status').notNull().default('pending'),
+    paidAt: timestamp('paid_at', { withTimezone: true }),
+    notes: text('notes'),
+    renegotiatedFromId: text('renegotiated_from_id'),
+    renegotiatedIntoId: text('renegotiated_into_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_cust_receivables_customer_id').on(table.customerId),
+    index('idx_cust_receivables_sale_id').on(table.saleId),
+    index('idx_cust_receivables_due_date').on(table.dueDate),
+    index('idx_cust_receivables_status').on(table.status),
+    check('chk_cust_rec_orig_nonneg', sql`${table.originalAmountCents} >= 0`),
+    check('chk_cust_rec_paid_nonneg', sql`${table.paidAmountCents} >= 0`),
+    check(
+      'chk_cust_rec_paid_lte_orig',
+      sql`${table.paidAmountCents} <= ${table.originalAmountCents}`
+    ),
+  ]
+);
+
+export const customerReceivablePayments = pgTable(
+  'customer_receivable_payments',
+  {
+    id: text('id').primaryKey(),
+    receivableId: text('receivable_id')
+      .notNull()
+      .references(() => customerReceivables.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    paymentDate: timestamp('payment_date', { withTimezone: true }).notNull().defaultNow(),
+    method: text('method').notNull(),
+    amountCents: integer('amount_cents').notNull(),
+    principalCents: integer('principal_cents').notNull().default(0),
+    interestCents: integer('interest_cents').notNull().default(0),
+    fineCents: integer('fine_cents').notNull().default(0),
+    discountCents: integer('discount_cents').notNull().default(0),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name'),
+    note: text('note'),
+    idempotencyKey: text('idempotency_key'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_cust_rec_payments_rec_id').on(table.receivableId),
+    uniqueIndex('idx_cust_rec_payments_idem')
+      .on(table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+    check('chk_cust_rec_payments_amount_pos', sql`${table.amountCents} > 0`),
+  ]
+);
+
+export const receivableRenegotiations = pgTable(
+  'receivable_renegotiations',
+  {
+    id: text('id').primaryKey(),
+    customerId: text('customer_id')
+      .notNull()
+      .references(() => customers.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    originalReceivableIdsJson: jsonb('original_receivable_ids_json').notNull(),
+    originalRemainingCents: integer('original_remaining_cents').notNull(),
+    discountCents: integer('discount_cents').notNull().default(0),
+    interestCents: integer('interest_cents').notNull().default(0),
+    newTotalCents: integer('new_total_cents').notNull(),
+    installmentsCount: integer('installments_count').notNull(),
+    firstDueDate: text('first_due_date').notNull(),
+    intervalDays: integer('interval_days').notNull().default(30),
+    reason: text('reason').notNull(),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_rec_renegotiations_cust').on(table.customerId, table.createdAt),
+    check('chk_rec_reneg_orig_pos', sql`${table.originalRemainingCents} > 0`),
+    check('chk_rec_reneg_new_pos', sql`${table.newTotalCents} > 0`),
+    check('chk_rec_reneg_inst_pos', sql`${table.installmentsCount} >= 1`),
+  ]
+);
+
+export const customerReceivableReversals = pgTable(
+  'customer_receivable_reversals',
+  {
+    id: text('id').primaryKey(),
+    paymentId: text('payment_id')
+      .notNull()
+      .references(() => customerReceivablePayments.id, {
+        onDelete: 'restrict',
+        onUpdate: 'cascade',
+      }),
+    receivableId: text('receivable_id')
+      .notNull()
+      .references(() => customerReceivables.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    customerId: text('customer_id')
+      .notNull()
+      .references(() => customers.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    reversedAmountCents: integer('reversed_amount_cents').notNull(),
+    reversedPrincipalCents: integer('reversed_principal_cents').notNull(),
+    reason: text('reason').notNull(),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name').notNull(),
+    idempotencyKey: text('idempotency_key'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('idx_cust_rec_reversals_payment_unique').on(table.paymentId),
+    uniqueIndex('idx_cust_rec_reversals_idem')
+      .on(table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+    check('chk_cust_rec_rev_amt_pos', sql`${table.reversedAmountCents} > 0`),
+    check('chk_cust_rec_rev_prin_pos', sql`${table.reversedPrincipalCents} > 0`),
+  ]
+);
+
+export const promotions = pgTable(
+  'promotions',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description'),
+    promoType: text('promo_type').notNull(),
+    scope: text('scope').notNull().default('product'),
+    productId: text('product_id').references(() => products.id, {
+      onDelete: 'cascade',
+      onUpdate: 'cascade',
+    }),
+    categoryName: text('category_name'),
+    discountPercent: numeric('discount_percent', { precision: 5, scale: 2 }),
+    discountCents: integer('discount_cents'),
+    promotionalPriceCents: integer('promotional_price_cents'),
+    buyQty: integer('buy_qty'),
+    getQty: integer('get_qty'),
+    progressiveTiersJson: jsonb('progressive_tiers_json'),
+    startsAt: timestamp('starts_at', { withTimezone: true }),
+    endsAt: timestamp('ends_at', { withTimezone: true }),
+    usageLimit: integer('usage_limit'),
+    usageCount: integer('usage_count').notNull().default(0),
+    priority: integer('priority').notNull().default(10),
+    combinable: boolean('combinable').notNull().default(false),
+    incompatibleGroup: text('incompatible_group'),
+    validDaysJson: jsonb('valid_days_json'),
+    validStartTime: text('valid_start_time'),
+    validEndTime: text('valid_end_time'),
+    minQty: integer('min_qty'),
+    minOrderCents: integer('min_order_cents'),
+    limitPerCustomer: integer('limit_per_customer'),
+    allowManualCombine: boolean('allow_manual_combine').notNull().default(true),
+    status: text('status').notNull().default('active'),
+    active: boolean('active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_promotions_active').on(table.active),
+    index('idx_promotions_product_id').on(table.productId),
+    index('idx_promotions_priority').on(table.priority),
+  ]
+);
+
+export const saleAppliedDiscounts = pgTable(
+  'sale_applied_discounts',
+  {
+    id: text('id').primaryKey(),
+    saleId: text('sale_id')
+      .notNull()
+      .references(() => sales.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    promotionId: text('promotion_id').references(() => promotions.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    discountSource: text('discount_source').notNull(),
+    description: text('description').notNull(),
+    discountCents: integer('discount_cents').notNull(),
+    operatorId: text('operator_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_sale_applied_discounts_sale_id').on(table.saleId),
+    check('chk_sale_applied_discounts_nonneg', sql`${table.discountCents} >= 0`),
+  ]
+);
+
+export const productKitItems = pgTable(
+  'product_kit_items',
+  {
+    id: text('id').primaryKey(),
+    kitProductId: text('kit_product_id')
+      .notNull()
+      .references(() => products.id, { onDelete: 'cascade', onUpdate: 'cascade' }),
+    componentProductId: text('component_product_id')
+      .notNull()
+      .references(() => products.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    qty: integer('qty').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_kit_items_kit_id').on(table.kitProductId),
+    index('idx_kit_items_component_id').on(table.componentProductId),
+    uniqueIndex('idx_kit_items_unique_pair').on(table.kitProductId, table.componentProductId),
+    check('chk_kit_items_qty_pos', sql`${table.qty} > 0`),
+    check('chk_kit_items_no_self', sql`${table.kitProductId} <> ${table.componentProductId}`),
+  ]
+);
+
+export const saleItemKitComponents = pgTable(
+  'sale_item_kit_components',
+  {
+    id: text('id').primaryKey(),
+    saleItemId: text('sale_item_id')
+      .notNull()
+      .references(() => saleItems.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    kitProductId: text('kit_product_id'),
+    componentProductId: text('component_product_id').references(() => products.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    componentName: text('component_name').notNull(),
+    qtyPerKit: integer('qty_per_kit').notNull(),
+    totalQty: integer('total_qty').notNull(),
+    unitCostCents: integer('unit_cost_cents'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_sale_kit_comp_sale_item_id').on(table.saleItemId),
+    index('idx_sale_kit_comp_component_id').on(table.componentProductId),
+  ]
+);
+
+export const saleReturns = pgTable(
+  'sale_returns',
+  {
+    id: text('id').primaryKey(),
+    saleId: text('sale_id')
+      .notNull()
+      .references(() => sales.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    customerId: text('customer_id').references(() => customers.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    returnType: text('return_type').notNull(),
+    reason: text('reason').notNull(),
+    responsible: text('responsible').notNull(),
+    operatorId: text('operator_id'),
+    refundMethod: text('refund_method').notNull(),
+    totalReturnedCents: integer('total_returned_cents').notNull(),
+    refundAmountCents: integer('refund_amount_cents').notNull().default(0),
+    storeCreditCents: integer('store_credit_cents').notNull().default(0),
+    exchangeSaleId: text('exchange_sale_id').references(() => sales.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    exchangeDifferenceCents: integer('exchange_difference_cents').notNull().default(0),
+    cashSessionId: text('cash_session_id').references(() => cashSessions.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    idempotencyKey: text('idempotency_key'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_sale_returns_sale_id').on(table.saleId),
+    index('idx_sale_returns_created_at').on(table.createdAt),
+    uniqueIndex('idx_sale_returns_idem')
+      .on(table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+    check('chk_sale_returns_total_nonneg', sql`${table.totalReturnedCents} >= 0`),
+    check('chk_sale_returns_refund_nonneg', sql`${table.refundAmountCents} >= 0`),
+    check('chk_sale_returns_credit_nonneg', sql`${table.storeCreditCents} >= 0`),
+  ]
+);
+
+export const saleReturnItems = pgTable(
+  'sale_return_items',
+  {
+    id: text('id').primaryKey(),
+    returnId: text('return_id')
+      .notNull()
+      .references(() => saleReturns.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    saleItemId: text('sale_item_id')
+      .notNull()
+      .references(() => saleItems.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    productId: text('product_id').references(() => products.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    productName: text('product_name').notNull(),
+    qty: integer('qty').notNull(),
+    unitPriceCents: integer('unit_price_cents').notNull(),
+    lineTotalCents: integer('line_total_cents').notNull(),
+    restock: boolean('restock').notNull().default(true),
+    destination: text('destination').notNull().default('restock'),
+  },
+  (table) => [
+    index('idx_sale_return_items_return_id').on(table.returnId),
+    index('idx_sale_return_items_sale_item_id').on(table.saleItemId),
+    check('chk_sale_return_items_qty_pos', sql`${table.qty} > 0`),
+  ]
+);
+
+export const saleCancellations = pgTable(
+  'sale_cancellations',
+  {
+    id: text('id').primaryKey(),
+    saleId: text('sale_id')
+      .notNull()
+      .references(() => sales.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    reason: text('reason').notNull(),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name').notNull(),
+    refundMethod: text('refund_method').notNull(),
+    refundAmountCents: integer('refund_amount_cents').notNull().default(0),
+    restocked: boolean('restocked').notNull().default(true),
+    cashSessionId: text('cash_session_id').references(() => cashSessions.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    idempotencyKey: text('idempotency_key'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('idx_sale_cancellations_sale_unique').on(table.saleId),
+    uniqueIndex('idx_sale_cancellations_idem')
+      .on(table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+    check('chk_sale_cancellations_refund_nonneg', sql`${table.refundAmountCents} >= 0`),
+  ]
+);
+
+export const inventoryCounts = pgTable(
+  'inventory_counts',
+  {
+    id: text('id').primaryKey(),
+    title: text('title').notNull(),
+    scope: text('scope').notNull().default('all'),
+    categoryFilter: text('category_filter'),
+    status: text('status').notNull().default('open'),
+    openedBy: text('opened_by').notNull(),
+    approvedBy: text('approved_by'),
+    openedAt: timestamp('opened_at', { withTimezone: true }).notNull().defaultNow(),
+    approvedAt: timestamp('approved_at', { withTimezone: true }),
+    notes: text('notes'),
+    approveIdempotencyKey: text('approve_idempotency_key'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_inventory_counts_status').on(table.status),
+    uniqueIndex('idx_inventory_counts_approve_idem')
+      .on(table.approveIdempotencyKey)
+      .where(sql`${table.approveIdempotencyKey} IS NOT NULL`),
+  ]
+);
+
+export const inventoryCountItems = pgTable(
+  'inventory_count_items',
+  {
+    id: text('id').primaryKey(),
+    inventoryCountId: text('inventory_count_id')
+      .notNull()
+      .references(() => inventoryCounts.id, { onDelete: 'cascade', onUpdate: 'cascade' }),
+    productId: text('product_id')
+      .notNull()
+      .references(() => products.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    productName: text('product_name').notNull(),
+    productSku: text('product_sku'),
+    snapshotStock: integer('snapshot_stock').notNull(),
+    countedStock: integer('counted_stock'),
+    concurrentDeltaAtApproval: integer('concurrent_delta_at_approval').notNull().default(0),
+    systemStockAtApproval: integer('system_stock_at_approval'),
+    difference: integer('difference'),
+    reason: text('reason'),
+    adjusted: boolean('adjusted').notNull().default(false),
+    recountsJson: jsonb('recounts_json').notNull().default([]),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_inv_count_items_count_id').on(table.inventoryCountId),
+    uniqueIndex('idx_inv_count_items_unique').on(table.inventoryCountId, table.productId),
+    check('chk_inv_count_snapshot_nonneg', sql`${table.snapshotStock} >= 0`),
+    check(
+      'chk_inv_count_counted_nonneg',
+      sql`${table.countedStock} IS NULL OR ${table.countedStock} >= 0`
+    ),
+  ]
+);
+
+export const productBatches = pgTable(
+  'product_batches',
+  {
+    id: text('id').primaryKey(),
+    productId: text('product_id')
+      .notNull()
+      .references(() => products.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    batchNumber: text('batch_number').notNull(),
+    qty: integer('qty').notNull().default(0),
+    initialQty: integer('initial_qty').notNull(),
+    unitCostCents: integer('unit_cost_cents'),
+    manufactureDate: text('manufacture_date'),
+    expiryDate: text('expiry_date').notNull(),
+    supplierId: text('supplier_id').references(() => suppliers.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    purchaseId: text('purchase_id').references(() => purchases.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    notes: text('notes'),
+    active: boolean('active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_product_batches_product_id').on(table.productId),
+    index('idx_product_batches_expiry_date').on(table.expiryDate),
+    uniqueIndex('idx_product_batches_unique_prod_lot').on(table.productId, table.batchNumber),
+    check('chk_product_batches_qty_nonneg', sql`${table.qty} >= 0`),
+    check('chk_product_batches_init_pos', sql`${table.initialQty} > 0`),
+  ]
+);
+
+export const batchMovements = pgTable(
+  'batch_movements',
+  {
+    id: text('id').primaryKey(),
+    batchId: text('batch_id')
+      .notNull()
+      .references(() => productBatches.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    productId: text('product_id')
+      .notNull()
+      .references(() => products.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    movementType: text('movement_type').notNull(),
+    qtyDelta: integer('qty_delta').notNull(),
+    previousQty: integer('previous_qty').notNull(),
+    newQty: integer('new_qty').notNull(),
+    referenceType: text('reference_type'),
+    referenceId: text('reference_id'),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name'),
+    reason: text('reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_batch_movements_batch_id').on(table.batchId, table.createdAt),
+    index('idx_batch_movements_product_id').on(table.productId, table.createdAt),
+    check('chk_batch_movements_prev', sql`${table.previousQty} >= 0`),
+    check('chk_batch_movements_new', sql`${table.newQty} >= 0`),
+  ]
+);
+
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: text('id').primaryKey(),
+    eventKey: text('event_key').notNull(),
+    category: text('category').notNull(),
+    severity: text('severity').notNull().default('warning'),
+    title: text('title').notNull(),
+    message: text('message').notNull(),
+    referenceType: text('reference_type'),
+    referenceId: text('reference_id'),
+    targetOperatorId: text('target_operator_id'),
+    targetRole: text('target_role'),
+    isManual: boolean('is_manual').notNull().default(false),
+    createdBy: text('created_by'),
+    isRead: boolean('is_read').notNull().default(false),
+    readAt: timestamp('read_at', { withTimezone: true }),
+    dismissed: boolean('dismissed').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('idx_notifications_event_key').on(table.eventKey),
+    index('idx_notifications_is_read').on(table.isRead),
+    index('idx_notifications_category').on(table.category),
+    index('idx_notifications_target_op').on(table.targetOperatorId),
+    index('idx_notifications_target_role').on(table.targetRole),
+  ]
+);
+
+export const auditLogs = pgTable(
+  'audit_logs',
+  {
+    id: text('id').primaryKey(),
+    module: text('module').notNull().default('general'),
+    action: text('action').notNull(),
+    entityType: text('entity_type').notNull(),
+    entityId: text('entity_id').notNull(),
+    operatorId: text('operator_id'),
+    operatorName: text('operator_name').notNull(),
+    summary: text('summary').notNull(),
+    detailsJson: jsonb('details_json').notNull().default({}),
+    previousValuesJson: jsonb('previous_values_json'),
+    newValuesJson: jsonb('new_values_json'),
+    reason: text('reason'),
+    outcome: text('outcome').notNull().default('success'),
+    technicalContext: jsonb('technical_context'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_audit_logs_entity').on(table.entityType, table.entityId),
+    index('idx_audit_logs_created_at').on(table.createdAt),
+    index('idx_audit_logs_module_action').on(table.module, table.action, table.createdAt),
+    index('idx_audit_logs_operator').on(table.operatorId, table.createdAt),
+  ]
+);
+
+export const salesGoals = pgTable(
+  'sales_goals',
+  {
+    id: text('id').primaryKey(),
+    title: text('title').notNull(),
+    goalType: text('goal_type').notNull().default('store'),
+    operatorId: text('operator_id').references(() => operators.id, {
+      onDelete: 'cascade',
+      onUpdate: 'cascade',
+    }),
+    categoryName: text('category_name'),
+    periodType: text('period_type').notNull().default('monthly'),
+    startsAt: text('starts_at').notNull(),
+    endsAt: text('ends_at').notNull(),
+    targetCents: integer('target_cents').notNull(),
+    active: boolean('active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_sales_goals_active_dates').on(table.active, table.startsAt, table.endsAt),
+    check('chk_sales_goals_target_pos', sql`${table.targetCents} > 0`),
+    check('chk_sales_goals_type', sql`${table.goalType} IN ('store', 'operator', 'category')`),
+  ]
+);
+
+export const commissionRules = pgTable(
+  'commission_rules',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    scope: text('scope').notNull().default('global'),
+    operatorId: text('operator_id').references(() => operators.id, {
+      onDelete: 'cascade',
+      onUpdate: 'cascade',
+    }),
+    categoryName: text('category_name'),
+    productId: text('product_id').references(() => products.id, {
+      onDelete: 'cascade',
+      onUpdate: 'cascade',
+    }),
+    ratePercent: numeric('rate_percent', { precision: 5, scale: 2 }).notNull(),
+    priority: integer('priority').notNull().default(10),
+    active: boolean('active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_commission_rules_active').on(table.active, table.priority),
+    check(
+      'chk_commission_rules_scope',
+      sql`${table.scope} IN ('global', 'operator', 'category', 'product')`
+    ),
+    check(
+      'chk_commission_rules_rate',
+      sql`${table.ratePercent} >= 0 AND ${table.ratePercent} <= 100`
+    ),
+  ]
+);
+
+export const salesCommissions = pgTable(
+  'sales_commissions',
+  {
+    id: text('id').primaryKey(),
+    saleId: text('sale_id')
+      .notNull()
+      .references(() => sales.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    operatorId: text('operator_id')
+      .notNull()
+      .references(() => operators.id, { onDelete: 'restrict', onUpdate: 'cascade' }),
+    operatorName: text('operator_name').notNull(),
+    ruleId: text('rule_id').references(() => commissionRules.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    ratePercent: numeric('rate_percent', { precision: 5, scale: 2 }).notNull(),
+    saleNetCents: integer('sale_net_cents').notNull(),
+    commissionCents: integer('commission_cents').notNull(),
+    reversedCents: integer('reversed_cents').notNull().default(0),
+    status: text('status').notNull().default('pending'),
+    approvedBy: text('approved_by'),
+    approvedAt: timestamp('approved_at', { withTimezone: true }),
+    paidAt: timestamp('paid_at', { withTimezone: true }),
+    financialEntryId: text('financial_entry_id'),
+    note: text('note'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('idx_sales_commissions_sale_op_unique').on(table.saleId, table.operatorId),
+    index('idx_sales_commissions_operator').on(table.operatorId, table.status),
+    check('chk_sales_commissions_net_nonneg', sql`${table.saleNetCents} >= 0`),
+    check('chk_sales_commissions_amt_nonneg', sql`${table.commissionCents} >= 0`),
+    check('chk_sales_commissions_rev_nonneg', sql`${table.reversedCents} >= 0`),
+    check(
+      'chk_sales_commissions_status',
+      sql`${table.status} IN ('pending', 'approved', 'paid', 'cancelled')`
+    ),
+  ]
+);
+
 export const schema = {
   categories,
   products,
@@ -610,4 +1440,30 @@ export const schema = {
   financialEntries,
   appSettings,
   schemaMigrations,
+  operators,
+  authSessions,
+  customers,
+  customerInteractions,
+  customerCreditLimitLogs,
+  customerCreditLedger,
+  customerReceivables,
+  customerReceivablePayments,
+  receivableRenegotiations,
+  customerReceivableReversals,
+  promotions,
+  saleAppliedDiscounts,
+  productKitItems,
+  saleItemKitComponents,
+  saleReturns,
+  saleReturnItems,
+  saleCancellations,
+  inventoryCounts,
+  inventoryCountItems,
+  productBatches,
+  batchMovements,
+  notifications,
+  auditLogs,
+  salesGoals,
+  commissionRules,
+  salesCommissions,
 };

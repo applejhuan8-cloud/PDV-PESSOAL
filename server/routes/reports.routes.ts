@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { requirePermission } from '../middleware/auth';
 import { getDreReport, getManagementReports } from '../services/reports.service';
 
 export function createReportsRouter(ctx: DatabaseContext): Router {
   const router = Router();
+  router.use(requirePermission(ctx, 'canViewFinancialReports'));
 
   router.get('/management', async (req, res, next) => {
     try {

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { resolveEffectiveActor } from '../middleware/auth';
 import {
   listStockMovements,
   registerStockMovement,
@@ -45,6 +46,7 @@ export function createStockRouter(ctx: DatabaseContext): Router {
   router.post('/', async (req, res, next) => {
     try {
       const parsed = stockMovementCreateSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canAdjustStock');
       const result = await registerStockMovement(ctx, parsed);
       res.status(201).json(result);
     } catch (err) {

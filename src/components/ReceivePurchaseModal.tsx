@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { api, ApiClientError } from '../services/api';
-import type { PayablePaymentMethod, Purchase } from '../types';
+import { api, ApiClientError, ReceivePurchaseBatchInput } from '../services/api';
+import type { PayablePaymentMethod, Product, Purchase } from '../types';
 import { formatBRL, generateId, getLocalDateString } from '../utils/formatters';
 
 interface ReceivePurchaseModalProps {
   isOpen: boolean;
   purchase: Purchase | null;
+  products?: Product[];
   onClose: () => void;
   onReceived: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -36,9 +37,18 @@ function addMonthsIso(iso: string, months: number): string {
   return `${targetY}-${String(targetM + 1).padStart(2, '0')}-${String(Math.min(d, maxD)).padStart(2, '0')}`;
 }
 
+interface BatchDraftRow {
+  productId: string;
+  batchNumber: string;
+  qty: string;
+  manufactureDate: string;
+  expiryDate: string;
+}
+
 export function ReceivePurchaseModal({
   isOpen,
   purchase,
+  products = [],
   onClose,
   onReceived,
   onNotify,
@@ -49,6 +59,7 @@ export function ReceivePurchaseModal({
   const [firstDueDate, setFirstDueDate] = useState(getLocalDateString());
   const [payCashNow, setPayCashNow] = useState(false);
   const [cashPaymentMethod, setCashPaymentMethod] = useState<PayablePaymentMethod>('Pix');
+  const [batchDrafts, setBatchDrafts] = useState<BatchDraftRow[]>([]);
   const [idempotencyKey, setIdempotencyKey] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,9 +73,23 @@ export function ReceivePurchaseModal({
     setFirstDueDate(purchase.firstDueDate || today);
     setPayCashNow(false);
     setCashPaymentMethod('Pix');
+    const initialBatches: BatchDraftRow[] = [];
+    for (const item of purchase.items) {
+      const prod = products.find((p) => p.id === item.productId);
+      if (prod?.trackBatches) {
+        initialBatches.push({
+          productId: item.productId,
+          batchNumber: '',
+          qty: String(item.qty),
+          manufactureDate: '',
+          expiryDate: '',
+        });
+      }
+    }
+    setBatchDrafts(initialBatches);
     setIdempotencyKey(generateId('rec_idem'));
     setError(null);
-  }, [isOpen, purchase]);
+  }, [isOpen, purchase, products]);
 
   if (!isOpen || !purchase) return null;
 
@@ -74,6 +99,26 @@ export function ReceivePurchaseModal({
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    const batchesPayload: ReceivePurchaseBatchInput[] = [];
+    for (const draft of batchDrafts) {
+      if (!draft.batchNumber.trim() && !draft.expiryDate) continue;
+      if (!draft.batchNumber.trim() || !draft.expiryDate) {
+        setError('Preencha número do lote e data de validade para os lotes informados.');
+        return;
+      }
+      const purchaseItem = purchase.items.find((it) => it.productId === draft.productId);
+      const netUnitCents = purchaseItem ? Math.round(purchaseItem.lineTotalCents / purchaseItem.qty) : null;
+      batchesPayload.push({
+        productId: draft.productId,
+        batchNumber: draft.batchNumber.trim(),
+        qty: Math.max(1, Math.round(Number(draft.qty) || 1)),
+        unitCostCents: netUnitCents,
+        manufactureDate: draft.manufactureDate || null,
+        expiryDate: draft.expiryDate,
+      });
+    }
+
     setIsSubmitting(true);
 
     try {
@@ -84,6 +129,7 @@ export function ReceivePurchaseModal({
         firstDueDate,
         payCashNow: paymentMode === 'cash' ? payCashNow : false,
         cashPaymentMethod: paymentMode === 'cash' && payCashNow ? cashPaymentMethod : undefined,
+        batches: batchesPayload.length > 0 ? batchesPayload : undefined,
         idempotencyKey,
       });
 
@@ -155,19 +201,101 @@ export function ReceivePurchaseModal({
             <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs sm:text-sm">
               {purchase.items.map((it) => {
                 const netUnit = Math.round(it.lineTotalCents / it.qty) / 100;
+                const itemBatches = batchDrafts
+                  .map((b, idx) => ({ b, idx }))
+                  .filter((x) => x.b.productId === it.productId);
                 return (
-                  <div key={it.id} className="px-4 py-2.5 flex items-center justify-between gap-3">
-                    <div>
-                      <p className="font-medium text-slate-900 dark:text-slate-100">
-                        {it.productName}
-                      </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                        Custo líquido de aquisição: {formatBRL(netUnit)}/{it.unit}
-                      </p>
+                  <div key={it.id} className="px-4 py-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="font-medium text-slate-900 dark:text-slate-100">
+                          {it.productName}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          Custo líquido de aquisição: {formatBRL(netUnit)}/{it.unit}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <span className="font-semibold tabular-nums text-[#10B981] whitespace-nowrap">
+                          +{it.qty} {it.unit}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchDrafts((prev) => [
+                              ...prev,
+                              {
+                                productId: it.productId,
+                                batchNumber: '',
+                                qty: String(it.qty),
+                                manufactureDate: '',
+                                expiryDate: '',
+                              },
+                            ])
+                          }
+                          className="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 hover:border-[#10B981] cursor-pointer"
+                        >
+                          + Lote
+                        </button>
+                      </div>
                     </div>
-                    <span className="font-semibold tabular-nums text-[#10B981] whitespace-nowrap">
-                      +{it.qty} {it.unit}
-                    </span>
+                    {itemBatches.map(({ b, idx }) => (
+                      <div
+                        key={idx}
+                        className="grid grid-cols-12 gap-2 items-center bg-slate-50 dark:bg-slate-950/50 rounded-lg p-2 text-xs"
+                      >
+                        <input
+                          type="text"
+                          value={b.batchNumber}
+                          onChange={(e) =>
+                            setBatchDrafts((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, batchNumber: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder="Nº Lote *"
+                          className="col-span-4 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 font-mono"
+                        />
+                        <input
+                          type="number"
+                          min="1"
+                          value={b.qty}
+                          onChange={(e) =>
+                            setBatchDrafts((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, qty: e.target.value } : row
+                              )
+                            )
+                          }
+                          className="col-span-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-right tabular-nums"
+                          title="Quantidade do lote"
+                        />
+                        <input
+                          type="date"
+                          value={b.expiryDate}
+                          onChange={(e) =>
+                            setBatchDrafts((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, expiryDate: e.target.value } : row
+                              )
+                            )
+                          }
+                          className="col-span-5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1"
+                          title="Validade *"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchDrafts((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="col-span-1 text-[#EF4444] text-center cursor-pointer"
+                          title="Remover lote"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 );
               })}

@@ -11,7 +11,7 @@ import { AppError } from '../utils/errors';
 import { centsToReais } from '../utils/money';
 import { makeId } from './categories.service';
 
-export type CashMovementType = 'supply' | 'bleed' | 'expense' | 'withdrawal' | 'adjustment';
+export type CashMovementType = 'supply' | 'bleed' | 'expense' | 'withdrawal' | 'adjustment' | 'refund';
 
 export interface CashMovementDTO {
   id: string;
@@ -92,6 +92,8 @@ export interface CashSessionDTO {
   cashExpenses: number;
   withdrawalsCents: number;
   withdrawals: number;
+  refundsCents: number;
+  refunds: number;
   adjustmentsCents: number;
   adjustments: number;
   salesCount: number;
@@ -239,7 +241,7 @@ export function buildReconciliationByMethod(
   let totalPendingSettlementCents = 0;
 
   for (const [method, data] of aggMap.entries()) {
-    const isPendingSettlement = method === 'Cartão Crédito';
+    const isPendingSettlement = method === 'Cartão Crédito' || method === 'Crediário';
     const receivedImmediatelyCents = isPendingSettlement ? 0 : data.soldCents;
     const pendingSettlementCents = isPendingSettlement ? data.soldCents : 0;
 
@@ -293,7 +295,12 @@ async function hydrateCashSessions(
         status: sales.status,
       })
       .from(sales)
-      .where(and(inArray(sales.cashSessionId, sessionIds), eq(sales.status, 'completed'))),
+      .where(
+        and(
+          inArray(sales.cashSessionId, sessionIds),
+          inArray(sales.status, ['completed', 'partially_returned', 'returned', 'cancelled'])
+        )
+      ),
   ]);
 
   const saleIds = saleRows.map((s) => s.id);
@@ -354,6 +361,7 @@ async function hydrateCashSessions(
     let bleedsCents = 0;
     let cashExpensesCents = 0;
     let withdrawalsCents = 0;
+    let refundsCents = 0;
     let adjustmentsCents = 0;
 
     for (const m of sessMovs) {
@@ -361,6 +369,7 @@ async function hydrateCashSessions(
       else if (m.movementType === 'bleed') bleedsCents += m.amountCents;
       else if (m.movementType === 'expense') cashExpensesCents += m.amountCents;
       else if (m.movementType === 'withdrawal') withdrawalsCents += m.amountCents;
+      else if (m.movementType === 'refund') refundsCents += m.amountCents;
       else if (m.movementType === 'adjustment') {
         adjustmentsCents += m.direction === 'in' ? m.amountCents : -m.amountCents;
       }
@@ -383,7 +392,8 @@ async function hydrateCashSessions(
       finalSupplies -
       finalBleeds -
       finalCashExpenses -
-      finalWithdrawals +
+      finalWithdrawals -
+      refundsCents +
       finalAdjustments;
 
     const expectedCashCents =
@@ -432,6 +442,8 @@ async function hydrateCashSessions(
       cashExpenses: centsToReais(finalCashExpenses),
       withdrawalsCents: finalWithdrawals,
       withdrawals: centsToReais(finalWithdrawals),
+      refundsCents,
+      refunds: centsToReais(refundsCents),
       adjustmentsCents: finalAdjustments,
       adjustments: centsToReais(finalAdjustments),
       salesCount: rec.salesCount,
@@ -646,7 +658,12 @@ export async function createCashMovement(
       tx
         .select({ id: sales.id })
         .from(sales)
-        .where(and(eq(sales.cashSessionId, sessionId), eq(sales.status, 'completed'))),
+        .where(
+          and(
+            eq(sales.cashSessionId, sessionId),
+            inArray(sales.status, ['completed', 'partially_returned', 'returned', 'cancelled'])
+          )
+        ),
     ]);
 
     const sessSaleIds = sessSales.map((s) => s.id);
@@ -772,7 +789,12 @@ export async function closeCashSession(
       tx
         .select({ id: sales.id })
         .from(sales)
-        .where(and(eq(sales.cashSessionId, sessionId), eq(sales.status, 'completed'))),
+        .where(
+          and(
+            eq(sales.cashSessionId, sessionId),
+            inArray(sales.status, ['completed', 'partially_returned', 'returned', 'cancelled'])
+          )
+        ),
     ]);
 
     const saleIds = saleRows.map((s) => s.id);
@@ -794,6 +816,7 @@ export async function closeCashSession(
     let bleedsCents = 0;
     let cashExpensesCents = 0;
     let withdrawalsCents = 0;
+    let refundsCents = 0;
     let adjustmentsCents = 0;
 
     for (const m of movRows) {
@@ -801,6 +824,7 @@ export async function closeCashSession(
       else if (m.movementType === 'bleed') bleedsCents += m.amountCents;
       else if (m.movementType === 'expense') cashExpensesCents += m.amountCents;
       else if (m.movementType === 'withdrawal') withdrawalsCents += m.amountCents;
+      else if (m.movementType === 'refund') refundsCents += m.amountCents;
       else if (m.movementType === 'adjustment') {
         adjustmentsCents += m.direction === 'in' ? m.amountCents : -m.amountCents;
       }
@@ -812,7 +836,8 @@ export async function closeCashSession(
       suppliesCents -
       bleedsCents -
       cashExpensesCents -
-      withdrawalsCents +
+      withdrawalsCents -
+      refundsCents +
       adjustmentsCents;
 
     const differenceCents = input.countedCashCents - expectedCashCents;
@@ -904,7 +929,12 @@ export async function getPaymentReconciliation(
     saleRows = await ctx.db
       .select({ id: sales.id, soldAt: sales.soldAt })
       .from(sales)
-      .where(and(eq(sales.cashSessionId, options.cashSessionId), eq(sales.status, 'completed')));
+      .where(
+        and(
+          eq(sales.cashSessionId, options.cashSessionId),
+          inArray(sales.status, ['completed', 'partially_returned', 'returned'])
+        )
+      );
   } else {
     const range = resolveDateRange({
       preset: options.preset ?? 'today',
@@ -918,7 +948,7 @@ export async function getPaymentReconciliation(
     const allCompleted = await ctx.db
       .select({ id: sales.id, soldAt: sales.soldAt })
       .from(sales)
-      .where(eq(sales.status, 'completed'));
+      .where(inArray(sales.status, ['completed', 'partially_returned', 'returned']));
 
     saleRows = allCompleted.filter((s) => {
       const iso = toLocalIsoDate(s.soldAt);

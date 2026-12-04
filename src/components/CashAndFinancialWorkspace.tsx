@@ -9,8 +9,10 @@ import type {
   IntegratedExpensesResponse,
   IntegratedRevenuesResponse,
   ManagementReports,
+  Operator,
   PaymentReconciliation,
   PeriodPreset,
+  Product,
 } from '../types';
 import { formatBRL, formatDateTime } from '../utils/formatters';
 import {
@@ -21,6 +23,7 @@ import {
   MOVEMENT_TYPE_LABELS,
   OpenCashSessionModal,
 } from './CashModals';
+import { GoalsCommissionsPanel } from './GoalsCommissionsPanel';
 
 type SectionTab =
   | 'overview'
@@ -30,11 +33,15 @@ type SectionTab =
   | 'expenses'
   | 'cashflow'
   | 'reports'
-  | 'dre';
+  | 'dre'
+  | 'goals';
 
 type ReportSubTab = 'sales' | 'products' | 'financial' | 'stock';
 
 interface CashAndFinancialWorkspaceProps {
+  products?: Product[];
+  operators?: Operator[];
+  activeOperator?: Operator | null;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
   onCashStatusChange?: (isOpen: boolean) => void;
 }
@@ -48,6 +55,7 @@ const SECTION_TABS: { id: SectionTab; label: string; icon: string }[] = [
   { id: 'cashflow', label: 'Fluxo de caixa', icon: 'fa-wallet' },
   { id: 'reports', label: 'Relatórios', icon: 'fa-file-lines' },
   { id: 'dre', label: 'Resultado gerencial', icon: 'fa-scale-balanced' },
+  { id: 'goals', label: 'Metas & Comissões', icon: 'fa-bullseye' },
 ];
 
 const PERIOD_OPTIONS: { id: PeriodPreset; label: string }[] = [
@@ -77,9 +85,13 @@ function formatIsoDateBR(isoDate: string | null | undefined): string {
 }
 
 export function CashAndFinancialWorkspace({
+  products = [],
+  operators = [],
+  activeOperator = null,
   onNotify,
   onCashStatusChange,
 }: CashAndFinancialWorkspaceProps) {
+  const canOpenCloseCash = activeOperator ? activeOperator.canOpenCloseCash : true;
   const [activeSection, setActiveSection] = useState<SectionTab>('overview');
   const [reportSubTab, setReportSubTab] = useState<ReportSubTab>('sales');
 
@@ -306,8 +318,10 @@ export function CashAndFinancialWorkspace({
           {!activeSession ? (
             <button
               type="button"
+              disabled={!canOpenCloseCash}
+              title={!canOpenCloseCash ? 'Operador sem permissão para abrir caixa' : undefined}
               onClick={() => setIsOpenCashModal(true)}
-              className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 disabled:opacity-45 text-white cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <i className="fa-solid fa-lock-open" aria-hidden="true" />
               <span>Abrir Caixa</span>
@@ -316,16 +330,20 @@ export function CashAndFinancialWorkspace({
             <>
               <button
                 type="button"
+                disabled={!canOpenCloseCash}
+                title={!canOpenCloseCash ? 'Operador sem permissão para movimentar caixa' : undefined}
                 onClick={() => setMovementModalType('supply')}
-                className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
               >
                 <i className="fa-solid fa-plus" aria-hidden="true" />
                 <span>Movimentar Caixa</span>
               </button>
               <button
                 type="button"
+                disabled={!canOpenCloseCash}
+                title={!canOpenCloseCash ? 'Operador sem permissão para fechar caixa' : undefined}
                 onClick={() => setIsCloseCashModal(true)}
-                className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-45 cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
               >
                 <i className="fa-solid fa-lock" aria-hidden="true" />
                 <span>Fechar Caixa</span>
@@ -647,29 +665,33 @@ export function CashAndFinancialWorkspace({
                       <div className="flex items-center gap-2 flex-wrap">
                         <button
                           type="button"
+                          disabled={!canOpenCloseCash}
                           onClick={() => setMovementModalType('supply')}
-                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 cursor-pointer"
                         >
                           + Suprimento
                         </button>
                         <button
                           type="button"
+                          disabled={!canOpenCloseCash}
                           onClick={() => setMovementModalType('bleed')}
-                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 cursor-pointer"
                         >
                           - Sangria
                         </button>
                         <button
                           type="button"
+                          disabled={!canOpenCloseCash}
                           onClick={() => setMovementModalType('expense')}
-                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 cursor-pointer"
                         >
                           - Despesa no Caixa
                         </button>
                         <button
                           type="button"
+                          disabled={!canOpenCloseCash}
                           onClick={() => setIsCloseCashModal(true)}
-                          className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 cursor-pointer"
+                          className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 disabled:opacity-45 cursor-pointer"
                         >
                           Fechar Caixa
                         </button>
@@ -736,8 +758,9 @@ export function CashAndFinancialWorkspace({
                     </p>
                     <button
                       type="button"
+                      disabled={!canOpenCloseCash}
                       onClick={() => setIsOpenCashModal(true)}
-                      className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white cursor-pointer"
+                      className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 disabled:opacity-45 text-white cursor-pointer"
                     >
                       Abrir Novo Caixa
                     </button>
@@ -1972,6 +1995,16 @@ export function CashAndFinancialWorkspace({
                   </div>
                 </div>
               </div>
+            )}
+
+            {/* 9. METAS & COMISSÕES */}
+            {activeSection === 'goals' && (
+              <GoalsCommissionsPanel
+                products={products}
+                operators={operators}
+                activeOperator={activeOperator}
+                onNotify={onNotify}
+              />
             )}
           </>
         )}

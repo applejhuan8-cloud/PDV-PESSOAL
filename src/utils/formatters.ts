@@ -28,6 +28,21 @@ export function formatDateTime(isoTimestamp: string): string {
   }).format(date);
 }
 
+export function formatDateTimeBR(isoTimestamp: string): string {
+  return formatDateTime(isoTimestamp);
+}
+
+export function reaisToCents(value: string | number): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.round(value * 100) : null;
+  }
+  const normalized = value.trim().replace(/\s+/g, '').replace(',', '.');
+  if (!normalized) return null;
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.round(parsed * 100);
+}
+
 export function getLocalDateString(dateInput: Date | string = new Date()): string {
   const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   if (Number.isNaN(date.getTime())) return '';

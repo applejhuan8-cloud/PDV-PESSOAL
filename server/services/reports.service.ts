@@ -194,7 +194,10 @@ export async function getDreReport(
   });
 
   const [completedSales, allProducts, allEntries] = await Promise.all([
-    ctx.db.select().from(sales).where(eq(sales.status, 'completed')),
+    ctx.db
+      .select()
+      .from(sales)
+      .where(inArray(sales.status, ['completed', 'partially_returned', 'returned'])),
     ctx.db.select().from(products),
     ctx.db.select().from(financialEntries),
   ]);
@@ -222,9 +225,10 @@ export async function getDreReport(
   let discountsCents = 0;
   let salesNetRevenueCents = 0;
   for (const s of periodSales) {
-    salesGrossRevenueCents += s.subtotalCents;
-    discountsCents += s.discountCents;
-    salesNetRevenueCents += s.totalCents;
+    const netRatio = s.totalCents > 0 ? Math.max(0, s.totalCents - s.returnedCents) / s.totalCents : 1;
+    salesGrossRevenueCents += Math.round(s.subtotalCents * netRatio);
+    discountsCents += Math.round(s.discountCents * netRatio);
+    salesNetRevenueCents += Math.max(0, s.totalCents - s.returnedCents);
   }
 
   let cogsCents = 0;
@@ -238,7 +242,9 @@ export async function getDreReport(
   >();
 
   for (const item of periodSaleItems) {
-    totalSoldUnits += item.qty;
+    const netQty = Math.max(0, item.qty - item.returnedQty);
+    if (netQty <= 0) continue;
+    totalSoldUnits += netQty;
     const resolvedUnitCost =
       item.unitCostCents !== null && item.unitCostCents !== undefined
         ? item.unitCostCents
@@ -247,7 +253,7 @@ export async function getDreReport(
           : null;
 
     if (resolvedUnitCost === null) {
-      uncostedUnits += item.qty;
+      uncostedUnits += netQty;
       uncostedItemsCount += 1;
       const key = item.productId ?? item.productName;
       const prev = uncostedMap.get(key) ?? {
@@ -256,12 +262,12 @@ export async function getDreReport(
         qty: 0,
         revenueCents: 0,
       };
-      prev.qty += item.qty;
-      prev.revenueCents += item.lineTotalCents;
+      prev.qty += netQty;
+      prev.revenueCents += Math.round((item.lineTotalCents * netQty) / item.qty);
       uncostedMap.set(key, prev);
     } else {
-      costedUnits += item.qty;
-      cogsCents += resolvedUnitCost * item.qty;
+      costedUnits += netQty;
+      cogsCents += resolvedUnitCost * netQty;
     }
   }
 
@@ -276,7 +282,9 @@ export async function getDreReport(
     if (entry.competenceDate < range.startDate || entry.competenceDate > range.endDate) continue;
 
     if (entry.entryType === 'revenue') {
-      otherRevenueCents += entry.amountCents;
+      if (entry.originType !== 'customer_receivable_payment') {
+        otherRevenueCents += entry.amountCents;
+      }
     } else if (entry.entryType === 'expense') {
       operatingExpensesCents += entry.amountCents;
       if (entry.status === 'paid') operatingExpensesPaidCents += entry.amountCents;
@@ -381,7 +389,10 @@ export async function getManagementReports(
     payablesSummary,
     inventorySummary,
   ] = await Promise.all([
-    ctx.db.select().from(sales).where(eq(sales.status, 'completed')),
+    ctx.db
+      .select()
+      .from(sales)
+      .where(inArray(sales.status, ['completed', 'partially_returned', 'returned'])),
     ctx.db.select().from(products),
     ctx.db.select().from(categories),
     ctx.db.select().from(stockMovements).orderBy(desc(stockMovements.createdAt)),
@@ -427,9 +438,18 @@ export async function getManagementReports(
       : [[], []];
 
   const rec = buildReconciliationByMethod(periodPayments);
-  const salesGross = periodSales.reduce((acc, s) => acc + s.subtotalCents, 0);
-  const salesDiscounts = periodSales.reduce((acc, s) => acc + s.discountCents, 0);
-  const salesNet = periodSales.reduce((acc, s) => acc + s.totalCents, 0);
+  const salesGross = periodSales.reduce((acc, s) => {
+    const r = s.totalCents > 0 ? Math.max(0, s.totalCents - s.returnedCents) / s.totalCents : 1;
+    return acc + Math.round(s.subtotalCents * r);
+  }, 0);
+  const salesDiscounts = periodSales.reduce((acc, s) => {
+    const r = s.totalCents > 0 ? Math.max(0, s.totalCents - s.returnedCents) / s.totalCents : 1;
+    return acc + Math.round(s.discountCents * r);
+  }, 0);
+  const salesNet = periodSales.reduce(
+    (acc, s) => acc + Math.max(0, s.totalCents - s.returnedCents),
+    0
+  );
   const averageTicketCents =
     periodSales.length > 0 ? Math.round(salesNet / periodSales.length) : 0;
 
@@ -451,11 +471,15 @@ export async function getManagementReports(
 
   let totalUnitsSold = 0;
   for (const item of periodSaleItems) {
-    totalUnitsSold += item.qty;
+    const netQty = Math.max(0, item.qty - item.returnedQty);
+    if (netQty <= 0) continue;
+
+    totalUnitsSold += netQty;
     const prod = item.productId ? productMap.get(item.productId) : undefined;
     const key = item.productId ?? `name:${item.productName}`;
     const ratio = saleRatioMap.get(item.saleId) ?? 1;
-    const itemNetCents = Math.round(item.lineTotalCents * ratio);
+    const grossForNetQty = Math.round((item.lineTotalCents * netQty) / item.qty);
+    const itemNetCents = Math.round(grossForNetQty * ratio);
 
     const resolvedCost =
       item.unitCostCents !== null && item.unitCostCents !== undefined
@@ -474,13 +498,13 @@ export async function getManagementReports(
       uncostedUnits: 0,
     };
 
-    cur.qtySold += item.qty;
-    cur.grossRevenueCents += item.lineTotalCents;
+    cur.qtySold += netQty;
+    cur.grossRevenueCents += grossForNetQty;
     cur.netRevenueCents += itemNetCents;
     if (resolvedCost !== null) {
-      cur.knownCogsCents += resolvedCost * item.qty;
+      cur.knownCogsCents += resolvedCost * netQty;
     } else {
-      cur.uncostedUnits += item.qty;
+      cur.uncostedUnits += netQty;
     }
     prodPerfMap.set(key, cur);
   }

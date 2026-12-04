@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { resolveEffectiveActor } from '../middleware/auth';
 import {
   cancelOrDeleteDraftPurchase,
   createPurchase,
@@ -54,7 +55,8 @@ export function createPurchasesRouter(ctx: DatabaseContext): Router {
   router.post('/', async (req, res, next) => {
     try {
       const parsed = purchaseCreateSchema.parse(req.body);
-      const purchase = await createPurchase(ctx, parsed);
+      const actor = await resolveEffectiveActor(ctx, req, 'canAdjustStock');
+      const purchase = await createPurchase(ctx, { ...parsed, actor });
       res.status(201).json({ purchase });
     } catch (err) {
       next(err);
@@ -64,6 +66,7 @@ export function createPurchasesRouter(ctx: DatabaseContext): Router {
   router.put('/:id', async (req, res, next) => {
     try {
       const parsed = purchaseUpdateSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canAdjustStock');
       const purchase = await updateDraftPurchase(ctx, req.params.id, parsed);
       res.json({ purchase });
     } catch (err) {
@@ -74,6 +77,7 @@ export function createPurchasesRouter(ctx: DatabaseContext): Router {
   router.patch('/:id', async (req, res, next) => {
     try {
       const parsed = purchaseUpdateSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canAdjustStock');
       const purchase = await updateDraftPurchase(ctx, req.params.id, parsed);
       res.json({ purchase });
     } catch (err) {
@@ -84,7 +88,8 @@ export function createPurchasesRouter(ctx: DatabaseContext): Router {
   router.post('/:id/receive', async (req, res, next) => {
     try {
       const parsed = purchaseReceiveSchema.parse(req.body ?? {});
-      const result = await receivePurchase(ctx, req.params.id, parsed);
+      const actor = await resolveEffectiveActor(ctx, req, 'canAdjustStock');
+      const result = await receivePurchase(ctx, req.params.id, { ...parsed, actor });
       res.json(result);
     } catch (err) {
       next(err);
@@ -94,6 +99,7 @@ export function createPurchasesRouter(ctx: DatabaseContext): Router {
   router.post('/:id/returns', async (req, res, next) => {
     try {
       const parsed = purchaseReturnCreateSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canAdjustStock');
       const result = await createPurchaseReturn(ctx, req.params.id, parsed);
       res.status(result.deduplicated ? 200 : 201).json(result);
     } catch (err) {
@@ -103,6 +109,7 @@ export function createPurchasesRouter(ctx: DatabaseContext): Router {
 
   router.delete('/:id', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canAdjustStock');
       const mode = req.query.mode === 'cancel' ? 'cancel' : 'delete';
       await cancelOrDeleteDraftPurchase(ctx, req.params.id, mode);
       res.json({ success: true, mode });

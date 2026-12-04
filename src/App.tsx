@@ -1,19 +1,30 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AuthGateModal, ChangePasswordModal } from './components/AuthGateModal';
 import { CashAndFinancialWorkspace } from './components/CashAndFinancialWorkspace';
-import { CheckoutModal } from './components/CheckoutModal';
+import { CheckoutConfirmExtra, CheckoutModal } from './components/CheckoutModal';
 import { ConfirmClearModal } from './components/ConfirmClearModal';
 import { DataManagementModal } from './components/DataManagementModal';
+import {
+  DocumentPrintView,
+  PrintableDocument,
+  triggerDocumentPrint,
+} from './components/DocumentPrintView';
+import { NotificationsDrawer } from './components/NotificationsDrawer';
 import { ProductHistoryModal } from './components/ProductHistoryModal';
 import { ProductModal } from './components/ProductModal';
 import { ProductsInventoryView } from './components/ProductsInventoryView';
 import { PurchasesWorkspace } from './components/PurchasesWorkspace';
 import { ReceiptPrintView } from './components/ReceiptPrintView';
 import { SalesHistory } from './components/SalesHistory';
+import { SettingsOperatorsModal } from './components/SettingsOperatorsModal';
 import { StockMovementModal } from './components/StockMovementModal';
 import { ToastContainer } from './components/ToastContainer';
 import {
   api,
   ApiClientError,
+  setApiAuthToken,
+  setApiOperatorId,
+  setOnUnauthorizedHandler,
   type LegacyImportStatus,
 } from './services/api';
 import {
@@ -21,9 +32,15 @@ import {
   type LegacyDetectionResult,
 } from './services/legacyMigration';
 import {
+  AppNotification,
+  AuthStatus,
   CartItem,
+  CartPromotionsEvaluation,
+  CommercialSettings,
+  Customer,
   InventorySummary,
   ManualStockMovementType,
+  Operator,
   PaymentMethod,
   Product,
   Sale,
@@ -40,6 +57,8 @@ import {
 } from './utils/formatters';
 
 type ActiveTab = 'pos' | 'inventory' | 'purchases' | 'cash_finance' | 'history';
+
+const ACTIVE_OPERATOR_STORAGE_KEY = 'pdv_active_operator_id';
 
 const EMPTY_SUMMARY: InventorySummary = {
   totalProducts: 0,
@@ -64,6 +83,14 @@ function loadInitialDarkMode(): boolean {
   }
 }
 
+function loadSavedOperatorId(): string {
+  try {
+    return localStorage.getItem(ACTIVE_OPERATOR_STORAGE_KEY) || 'op_admin';
+  } catch {
+    return 'op_admin';
+  }
+}
+
 export default function App() {
   const [products, setProducts] = useState<Product[]>([]);
   const [inventorySummary, setInventorySummary] = useState<InventorySummary>(EMPTY_SUMMARY);
@@ -74,12 +101,37 @@ export default function App() {
   const [isCashSessionOpen, setIsCashSessionOpen] = useState<boolean>(false);
   const [isDark, setIsDark] = useState<boolean>(loadInitialDarkMode);
 
+  // Auth & RBAC State (Migration 0007)
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authenticatedOperator, setAuthenticatedOperator] = useState<Operator | null>(null);
+  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
+  const [isChangePasswordOpen, setIsChangePasswordOpen] = useState<boolean>(false);
+  const [expiredBatchCheckoutError, setExpiredBatchCheckoutError] = useState<string | null>(null);
+
+  // Stage 05 State
+  const [commercialSettings, setCommercialSettings] = useState<CommercialSettings | null>(null);
+  const [operators, setOperators] = useState<Operator[]>([]);
+  const [activeOperatorId, setActiveOperatorId] = useState<string>(() => {
+    const initial = loadSavedOperatorId();
+    setApiOperatorId(initial);
+    return initial;
+  });
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState<boolean>(false);
+  const [isSyncingNotifications, setIsSyncingNotifications] = useState<boolean>(false);
+  const [isSettingsModalOpen, setIsSettingsModalOpen] = useState<boolean>(false);
+  const [printDocument, setPrintDocument] = useState<PrintableDocument | null>(null);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('pos');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<string>('Todos');
 
   const [cart, setCart] = useState<CartItem[]>([]);
   const [discountInput, setDiscountInput] = useState<string>('0');
+  const [promoEvaluation, setPromoEvaluation] = useState<CartPromotionsEvaluation | null>(null);
 
   const [isProductModalOpen, setIsProductModalOpen] = useState<boolean>(false);
   const [editingProductForModal, setEditingProductForModal] = useState<Product | null>(null);
@@ -119,6 +171,63 @@ export default function App() {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
+  // Sync operator header & storage
+  const handleSelectOperator = useCallback((operatorId: string) => {
+    setActiveOperatorId(operatorId);
+    setApiOperatorId(operatorId);
+    try {
+      localStorage.setItem(ACTIVE_OPERATOR_STORAGE_KEY, operatorId);
+    } catch {
+      // ignore storage failure
+    }
+  }, []);
+
+  const activeOperator = useMemo(
+    () =>
+      authenticatedOperator ??
+      operators.find((o) => o.id === activeOperatorId) ??
+      operators[0] ??
+      null,
+    [authenticatedOperator, operators, activeOperatorId]
+  );
+
+  const activeOperatorName = activeOperator?.name ?? 'Administrador';
+
+  const refreshNotifications = useCallback(async (sync = false) => {
+    try {
+      const res = sync ? await api.syncNotifications() : await api.fetchNotifications();
+      setNotifications(res.notifications);
+      setUnreadNotificationsCount(res.unreadCount);
+    } catch {
+      // keep existing notifications
+    }
+  }, []);
+
+  const refreshCustomers = useCallback(async () => {
+    try {
+      const list = await api.fetchCustomers({ includeInactive: false });
+      setCustomers(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshOperators = useCallback(async () => {
+    try {
+      const list = await api.fetchOperators(true);
+      setOperators(list);
+      const currentValid = list.find((o) => o.id === activeOperatorId && o.active);
+      if (!currentValid) {
+        const fallback = list.find((o) => o.active) ?? list[0];
+        if (fallback) {
+          handleSelectOperator(fallback.id);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [activeOperatorId, handleSelectOperator]);
+
   const refreshInventoryState = useCallback(async () => {
     const [fetchedProducts, fetchedSummary, fetchedMovements] = await Promise.all([
       api.fetchProducts({ status: 'all' }),
@@ -128,9 +237,20 @@ export default function App() {
     setProducts(fetchedProducts);
     setInventorySummary(fetchedSummary);
     setStockMovements(fetchedMovements);
-  }, []);
+    void refreshNotifications(true);
+  }, [refreshNotifications]);
+
+  const refreshSalesAndInventory = useCallback(async () => {
+    const [fetchedSales] = await Promise.all([
+      api.fetchSales(),
+      refreshInventoryState(),
+      refreshCustomers(),
+    ]);
+    setSales(fetchedSales);
+  }, [refreshInventoryState, refreshCustomers]);
 
   const loadDatabaseState = useCallback(async () => {
+    setIsLoadingData(true);
     try {
       const [
         fetchedProducts,
@@ -141,6 +261,10 @@ export default function App() {
         status,
         payablesSum,
         activeCash,
+        commSettings,
+        fetchedOperators,
+        fetchedCustomers,
+        fetchedNotifs,
       ] = await Promise.all([
         api.fetchProducts({ status: 'all' }),
         api.fetchInventorySummary(),
@@ -150,6 +274,10 @@ export default function App() {
         api.fetchImportStatus(),
         api.fetchPayablesSummary().catch(() => null),
         api.fetchActiveCashSession().catch(() => null),
+        api.fetchCommercialSettings().catch(() => null),
+        api.fetchOperators(true).catch(() => []),
+        api.fetchCustomers({ includeInactive: false }).catch(() => []),
+        api.fetchNotifications({ sync: true }).catch(() => ({ notifications: [], unreadCount: 0 })),
       ]);
 
       setProducts(fetchedProducts);
@@ -161,12 +289,31 @@ export default function App() {
         setOverduePayablesCount(payablesSum.overdueCount);
       }
       setIsCashSessionOpen(Boolean(activeCash));
+      if (commSettings) {
+        setCommercialSettings(commSettings);
+      }
+      if (fetchedOperators.length > 0) {
+        setOperators(fetchedOperators);
+        const savedId = loadSavedOperatorId();
+        const found = fetchedOperators.find((o) => o.id === savedId && o.active);
+        const resolved = found ?? fetchedOperators.find((o) => o.active) ?? fetchedOperators[0];
+        if (resolved) {
+          setActiveOperatorId(resolved.id);
+          setApiOperatorId(resolved.id);
+        }
+      }
+      setCustomers(fetchedCustomers);
+      setNotifications(fetchedNotifs.notifications);
+      setUnreadNotificationsCount(fetchedNotifs.unreadCount);
       setLegacyDetection(detectLegacyLocalStorage());
 
       if (settings.theme === 'dark' || settings.theme === 'light') {
         setIsDark(settings.theme === 'dark');
       }
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        return;
+      }
       const msg =
         err instanceof ApiClientError
           ? err.message
@@ -181,8 +328,78 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void loadDatabaseState();
+    setOnUnauthorizedHandler(() => {
+      setAuthenticatedOperator(null);
+      setApiAuthToken(null);
+      void api.fetchAuthStatus().then(setAuthStatus).catch(() => {});
+    });
+    return () => setOnUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const bootstrapCheck = async () => {
+      setIsCheckingAuth(true);
+      try {
+        const status = await api.fetchAuthStatus();
+        if (!active) return;
+        setAuthStatus(status);
+        if (status.needsBootstrap && !status.hasPasswordUsers) {
+          setAuthenticatedOperator(null);
+          setIsLoadingData(false);
+          return;
+        }
+        if (status.hasPasswordUsers) {
+          try {
+            const me = await api.fetchCurrentUser();
+            if (!active) return;
+            if (me.authenticated && me.operator) {
+              setAuthenticatedOperator(me.operator);
+              setActiveOperatorId(me.operator.id);
+              setApiOperatorId(me.operator.id);
+              await loadDatabaseState();
+              return;
+            }
+          } catch {
+            // unauthenticated
+          }
+          if (!active) return;
+          setAuthenticatedOperator(null);
+          setIsLoadingData(false);
+          return;
+        }
+        await loadDatabaseState();
+      } catch {
+        if (active) {
+          await loadDatabaseState();
+        }
+      } finally {
+        if (active) setIsCheckingAuth(false);
+      }
+    };
+    void bootstrapCheck();
+    return () => {
+      active = false;
+    };
   }, [loadDatabaseState]);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore
+    }
+    setAuthenticatedOperator(null);
+    setApiAuthToken(null);
+    setIsChangePasswordOpen(false);
+    setIsSettingsModalOpen(false);
+    try {
+      const status = await api.fetchAuthStatus();
+      setAuthStatus(status);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   // Autofocus search bar on load and when switching back to Frente de Caixa
   useEffect(() => {
@@ -218,12 +435,17 @@ export default function App() {
   );
 
   const handlePrintReceipt = useCallback((saleToPrint: Sale) => {
+    document.body.classList.remove('print-report-mode', 'print-document-mode', 'print-thermal-doc');
     setReceiptSale(saleToPrint);
     requestAnimationFrame(() => {
       setTimeout(() => {
         window.print();
       }, 60);
     });
+  }, []);
+
+  const handlePrintDocument = useCallback((doc: PrintableDocument) => {
+    triggerDocumentPrint(setPrintDocument, doc);
   }, []);
 
   // Global keyboard shortcuts: F2 focuses search bar, Esc closes any open modal
@@ -238,6 +460,8 @@ export default function App() {
         setIsCheckoutModalOpen(false);
         setIsClearConfirmOpen(false);
         setIsDataModalOpen(false);
+        setIsSettingsModalOpen(false);
+        setIsNotificationsOpen(false);
         setActiveTab('pos');
         setTimeout(() => {
           searchInputRef.current?.focus();
@@ -248,6 +472,10 @@ export default function App() {
           setIsClearConfirmOpen(false);
         } else if (isCheckoutModalOpen) {
           setIsCheckoutModalOpen(false);
+        } else if (isNotificationsOpen) {
+          setIsNotificationsOpen(false);
+        } else if (isSettingsModalOpen) {
+          setIsSettingsModalOpen(false);
         } else if (isStockMovementModalOpen) {
           setIsStockMovementModalOpen(false);
         } else if (historyModalProduct) {
@@ -268,6 +496,8 @@ export default function App() {
   }, [
     isClearConfirmOpen,
     isCheckoutModalOpen,
+    isNotificationsOpen,
+    isSettingsModalOpen,
     isStockMovementModalOpen,
     historyModalProduct,
     isProductModalOpen,
@@ -320,6 +550,10 @@ export default function App() {
     (product: Product) => {
       if (product.active === false) {
         addToast('error', `"${product.name}" está inativo e não pode ser vendido.`);
+        return;
+      }
+      if (product.comboExpired) {
+        addToast('error', `"${product.name}" é um combo com validade expirada.`);
         return;
       }
       if (product.stock <= 0) {
@@ -416,6 +650,8 @@ export default function App() {
   const handleConfirmClearCart = () => {
     setCart([]);
     setDiscountInput('0');
+    setSelectedCustomerId(null);
+    setPromoEvaluation(null);
     setIsClearConfirmOpen(false);
     addToast('info', 'Carrinho limpo.');
     searchInputRef.current?.focus();
@@ -436,10 +672,46 @@ export default function App() {
     return Math.round(parsed * 100) / 100;
   }, [discountInput]);
 
+  // Evaluate automatic promotions whenever cart, manual discount or customer changes
+  useEffect(() => {
+    if (cart.length === 0) {
+      setPromoEvaluation(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void api
+        .evaluatePromotions({
+          items: cart.map((i) => ({ productId: i.productId, qty: i.qty })),
+          manualDiscountPercent: discountPercent,
+          customerId: selectedCustomerId,
+        })
+        .then((evaluation) => {
+          if (!cancelled) {
+            setPromoEvaluation(evaluation);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setPromoEvaluation(null);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [cart, discountPercent, selectedCustomerId]);
+
+  const promotionDiscount = promoEvaluation
+    ? promoEvaluation.promotionDiscountCents / 100
+    : 0;
+
   const total = useMemo(() => {
+    if (promoEvaluation) {
+      return Math.max(0, promoEvaluation.totalCents / 100);
+    }
     const discounted = subtotal * (1 - discountPercent / 100);
     return Math.max(0, Math.round(discounted * 100) / 100);
-  }, [subtotal, discountPercent]);
+  }, [promoEvaluation, subtotal, discountPercent]);
 
   const totalCartUnits = useMemo(
     () => cart.reduce((sum, item) => sum + item.qty, 0),
@@ -449,7 +721,10 @@ export default function App() {
   const handleSaveProduct = async (
     savedProduct: Product,
     isEdit: boolean,
-    meta?: { priceReason?: string }
+    meta?: {
+      priceReason?: string;
+      kitComponents?: { componentProductId: string; qty: number }[];
+    }
   ): Promise<boolean> => {
     try {
       const salePriceCents =
@@ -474,6 +749,12 @@ export default function App() {
             minStock: savedProduct.minStock ?? 0,
             unit: savedProduct.unit || 'un',
             active: savedProduct.active !== false,
+            isKit: Boolean(savedProduct.isKit),
+            trackBatches: Boolean(savedProduct.trackBatches),
+            imageDataUrl: savedProduct.imageDataUrl ?? null,
+            comboValidFrom: savedProduct.comboValidFrom ?? null,
+            comboValidTo: savedProduct.comboValidTo ?? null,
+            kitComponents: meta?.kitComponents,
             priceReason: meta?.priceReason,
           })
         : await api.createProduct({
@@ -489,6 +770,12 @@ export default function App() {
             minStock: savedProduct.minStock ?? 0,
             unit: savedProduct.unit || 'un',
             active: savedProduct.active !== false,
+            isKit: Boolean(savedProduct.isKit),
+            trackBatches: Boolean(savedProduct.trackBatches),
+            imageDataUrl: savedProduct.imageDataUrl ?? null,
+            comboValidFrom: savedProduct.comboValidFrom ?? null,
+            comboValidTo: savedProduct.comboValidTo ?? null,
+            kitComponents: meta?.kitComponents,
             priceReason: meta?.priceReason,
           });
 
@@ -620,15 +907,26 @@ export default function App() {
   };
 
   const openCheckoutModal = () => {
+    if (activeOperator && !activeOperator.canSell) {
+      addToast('error', 'Seu perfil não possui permissão para finalizar vendas.');
+      return;
+    }
+    setExpiredBatchCheckoutError(null);
     setCheckoutIdempotencyKey(generateId('idem'));
     setIsCheckoutModalOpen(true);
   };
 
   const handleConfirmSale = async (
     paymentMethod: PaymentMethod,
-    amountReceived?: number
+    amountReceived?: number,
+    _change?: number,
+    extra?: CheckoutConfirmExtra
   ) => {
     if (cart.length === 0 || isSubmittingSale) return;
+    if (activeOperator && !activeOperator.canSell) {
+      addToast('error', 'Seu perfil não possui permissão para finalizar vendas.');
+      return;
+    }
 
     for (const item of cart) {
       const product = products.find((p) => p.id === item.productId);
@@ -638,6 +936,10 @@ export default function App() {
       }
       if (product.active === false) {
         addToast('error', `Produto "${product.name}" está inativo e não pode ser vendido.`);
+        return;
+      }
+      if (product.comboExpired) {
+        addToast('error', `Produto "${product.name}" é um combo expirado e não pode ser vendido.`);
         return;
       }
       if (product.stock < item.qty) {
@@ -650,6 +952,7 @@ export default function App() {
     }
 
     setIsSubmittingSale(true);
+    setExpiredBatchCheckoutError(null);
     try {
       const { sale: createdSale } = await api.createSale({
         items: cart.map((item) => ({
@@ -662,10 +965,24 @@ export default function App() {
           typeof amountReceived === 'number'
             ? Math.round(amountReceived * 100)
             : null,
+        payments: extra?.payments,
+        downPaymentCents: extra?.downPaymentCents,
+        downPaymentMethod: extra?.downPaymentMethod,
+        creditIntervalDays: extra?.creditIntervalDays,
+        creditInstallments: extra?.creditInstallments,
+        customerId: extra?.customerId ?? selectedCustomerId ?? null,
+        operatorId: activeOperator?.id ?? activeOperatorId,
+        applyPromotions: true,
+        creditInstallmentsCount: extra?.creditInstallmentsCount,
+        creditFirstDueDate: extra?.creditFirstDueDate,
+        allowCreditLimitOverride: extra?.allowCreditLimitOverride,
+        creditOverrideReason: extra?.creditOverrideReason,
+        allowExpiredBatchOverride: extra?.allowExpiredBatchOverride,
+        expiredBatchReason: extra?.expiredBatchReason,
         idempotencyKey: checkoutIdempotencyKey || generateId('idem'),
       });
 
-      await refreshInventoryState();
+      await Promise.all([refreshInventoryState(), refreshCustomers()]);
       setSales((prev) => {
         const withoutDup = prev.filter((s) => s.id !== createdSale.id);
         return [createdSale, ...withoutDup];
@@ -674,7 +991,10 @@ export default function App() {
       setReceiptSale(createdSale);
       setCart([]);
       setDiscountInput('0');
+      setSelectedCustomerId(null);
+      setPromoEvaluation(null);
       setCheckoutIdempotencyKey('');
+      setExpiredBatchCheckoutError(null);
       setIsCheckoutModalOpen(false);
       setIsMobileCartOpen(false);
 
@@ -689,11 +1009,49 @@ export default function App() {
         searchInputRef.current?.focus();
       }, 60);
     } catch (err) {
+      if (err instanceof ApiClientError && err.code === 'EXPIRED_BATCH_SALE') {
+        setExpiredBatchCheckoutError(err.message);
+        addToast('error', err.message);
+        return;
+      }
       const msg =
         err instanceof ApiClientError ? err.message : 'Erro ao registrar venda.';
       addToast('error', msg);
     } finally {
       setIsSubmittingSale(false);
+    }
+  };
+
+  const handleNotificationNavigate = (notif: AppNotification) => {
+    setIsNotificationsOpen(false);
+    if (
+      notif.category === 'low_stock' ||
+      notif.category === 'out_of_stock' ||
+      notif.category === 'batch_expired' ||
+      notif.category === 'batch_expiring' ||
+      notif.category === 'batch_expiry' ||
+      notif.category === 'inventory_divergence'
+    ) {
+      setActiveTab('inventory');
+    } else if (
+      notif.category === 'payable_overdue' ||
+      notif.category === 'overdue_payable' ||
+      notif.category === 'purchase_pending' ||
+      notif.category === 'draft_purchase'
+    ) {
+      setActiveTab('purchases');
+    } else if (
+      notif.category === 'cash_open' ||
+      notif.category === 'cash_session' ||
+      notif.category === 'sales_goal'
+    ) {
+      setActiveTab('cash_finance');
+    } else if (
+      notif.category === 'receivable_overdue' ||
+      notif.category === 'receivable_due_soon' ||
+      notif.category === 'overdue_receivable'
+    ) {
+      setActiveTab('history');
     }
   };
 
@@ -720,6 +1078,26 @@ export default function App() {
           <i className="fa-solid fa-trash-can" aria-hidden="true" />
           <span>Limpar Carrinho</span>
         </button>
+      </div>
+
+      {/* Customer quick selector */}
+      <div className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/30 shrink-0">
+        <select
+          value={selectedCustomerId ?? ''}
+          onChange={(e) => setSelectedCustomerId(e.target.value || null)}
+          aria-label="Selecionar cliente para a venda"
+          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 focus:border-[#10B981] focus:outline-none"
+        >
+          <option value="">Cliente: Consumidor padrão</option>
+          {customers
+            .filter((c) => c.active)
+            .map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+                {c.storeCredit > 0 ? ` (Crédito ${formatBRL(c.storeCredit)})` : ''}
+              </option>
+            ))}
+        </select>
       </div>
 
       {/* Cart Items */}
@@ -769,6 +1147,10 @@ export default function App() {
             {cart.map((item) => {
               const prod = products.find((p) => p.id === item.productId);
               const maxStock = prod ? prod.stock : item.qty;
+              const evaluatedItem = promoEvaluation?.items.find(
+                (ei) => ei.productId === item.productId
+              );
+              const itemPromoCents = evaluatedItem?.promotionDiscountCents ?? 0;
 
               return (
                 <div key={item.productId} className="py-3 first:pt-0 last:pb-0 space-y-2">
@@ -779,6 +1161,11 @@ export default function App() {
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
                         {formatBRL(item.unitPrice)} un.
+                        {itemPromoCents > 0 && (
+                          <span className="ml-2 text-[#10B981] font-medium">
+                            (-{formatBRL(itemPromoCents / 100)} promo)
+                          </span>
+                        )}
                       </p>
                     </div>
                     <button
@@ -817,7 +1204,9 @@ export default function App() {
                     </div>
 
                     <span className="text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                      {formatBRL(item.unitPrice * item.qty)}
+                      {formatBRL(
+                        Math.max(0, item.unitPrice * item.qty - itemPromoCents / 100)
+                      )}
                     </span>
                   </div>
                 </div>
@@ -837,6 +1226,17 @@ export default function App() {
             </span>
           </div>
 
+          {promotionDiscount > 0 && (
+            <div className="flex items-center justify-between text-xs text-emerald-700 dark:text-emerald-400">
+              <span>
+                Promoções ({promoEvaluation?.appliedPromotions.map((p) => p.promotionName).join(', ')})
+              </span>
+              <span className="tabular-nums font-semibold">
+                -{formatBRL(promotionDiscount)}
+              </span>
+            </div>
+          )}
+
           <div className="flex items-center justify-between gap-3">
             <label
               htmlFor="cart-discount"
@@ -847,7 +1247,12 @@ export default function App() {
             <div className="flex items-center gap-2">
               {discountPercent > 0 && (
                 <span className="text-xs tabular-nums text-emerald-700 dark:text-emerald-400">
-                  -{formatBRL(subtotal - total)}
+                  -
+                  {formatBRL(
+                    promoEvaluation
+                      ? promoEvaluation.manualDiscountCents / 100
+                      : Math.max(0, subtotal - total)
+                  )}
                 </span>
               )}
               <input
@@ -877,14 +1282,26 @@ export default function App() {
           </div>
         </div>
 
+        {activeOperator &&
+          !activeOperator.canOverrideDiscount &&
+          discountPercent > (activeOperator.maxDiscountPercent ?? 15) && (
+            <div className="rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+              Seu limite de desconto sem autorização é {activeOperator.maxDiscountPercent ?? 15}%.
+            </div>
+          )}
+
         <button
           type="button"
-          disabled={cart.length === 0}
+          disabled={cart.length === 0 || (activeOperator ? !activeOperator.canSell : false)}
           onClick={openCheckoutModal}
           className="w-full py-3 px-4 rounded-xl bg-[#10B981] hover:bg-emerald-600 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-2 whitespace-nowrap"
         >
           <i className="fa-solid fa-check-double text-sm" aria-hidden="true" />
-          <span>Finalizar Venda</span>
+          <span>
+            {activeOperator && !activeOperator.canSell
+              ? 'Perfil sem permissão de venda'
+              : 'Finalizar Venda'}
+          </span>
         </button>
       </div>
     </div>
@@ -892,26 +1309,37 @@ export default function App() {
 
   return (
     <>
-      <div id="app-shell" className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      <div
+        id="app-shell"
+        className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+      >
         {/* Top Bar */}
         <header className="sticky top-0 z-30 h-16 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm">
-          <div className="max-w-[1440px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
+          <div className="max-w-[1440px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-3 sm:gap-5">
             {/* Zone 1: Brand Title */}
             <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#10B981] text-white text-sm">
-                <i className="fa-solid fa-cash-register" aria-hidden="true" />
-              </span>
+              {commercialSettings?.logoDataUrl ? (
+                <img
+                  src={commercialSettings.logoDataUrl}
+                  alt={commercialSettings.storeName}
+                  className="h-8 w-8 rounded-lg object-contain bg-white border border-slate-200"
+                />
+              ) : (
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#10B981] text-white text-sm">
+                  <i className="fa-solid fa-cash-register" aria-hidden="true" />
+                </span>
+              )}
               <span className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                PDV Pessoal
+                {commercialSettings?.storeName || 'PDV Pessoal'}
               </span>
             </div>
 
             {/* Zone 2: Navigation Links */}
-            <nav aria-label="Navegação principal" className="flex items-center gap-1 sm:gap-5 overflow-x-auto">
+            <nav aria-label="Navegação principal" className="flex items-center gap-1 sm:gap-4 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setActiveTab('pos')}
-                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                className={`py-2 px-2 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
                   activeTab === 'pos'
                     ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -922,7 +1350,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab('inventory')}
-                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
+                className={`py-2 px-2 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
                   activeTab === 'inventory'
                     ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -941,7 +1369,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab('purchases')}
-                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
+                className={`py-2 px-2 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
                   activeTab === 'purchases'
                     ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -960,7 +1388,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab('cash_finance')}
-                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
+                className={`py-2 px-2 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 inline-flex items-center gap-1.5 ${
                   activeTab === 'cash_finance'
                     ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -980,29 +1408,104 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab('history')}
-                className={`py-2 px-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                className={`py-2 px-2 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
                   activeTab === 'history'
                     ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                Histórico de Vendas
+                Vendas e Pós-Venda
               </button>
             </nav>
 
-            {/* Zone 3: Primary Action, Data Management & Theme Toggle */}
-            <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {/* Zone 3: Operator, Alerts, Settings, Primary Action, Backup & Theme */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {authStatus?.hasPasswordUsers && authenticatedOperator ? (
+                <div className="hidden xl:flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-xs">
+                  <span
+                    className="font-medium text-slate-700 dark:text-slate-200 truncate max-w-[120px]"
+                    title={`${authenticatedOperator.name} (@${authenticatedOperator.login ?? ''})`}
+                  >
+                    {authenticatedOperator.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsChangePasswordOpen(true)}
+                    title="Alterar minha senha"
+                    className="text-slate-500 hover:text-[#10B981] cursor-pointer px-1"
+                  >
+                    <i className="fa-solid fa-key text-[11px]" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    title="Sair da sessão"
+                    className="text-slate-500 hover:text-[#EF4444] cursor-pointer px-1"
+                  >
+                    <i className="fa-solid fa-right-from-bracket text-[11px]" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : (
+                operators.length > 0 && (
+                  <select
+                    value={activeOperatorId}
+                    onChange={(e) => handleSelectOperator(e.target.value)}
+                    aria-label="Operador ativo"
+                    title="Operador ativo"
+                    className="hidden xl:block rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 focus:border-[#10B981] focus:outline-none max-w-[130px]"
+                  >
+                    {operators
+                      .filter((op) => op.active)
+                      .map((op) => (
+                        <option key={op.id} value={op.id}>
+                          {op.name}
+                        </option>
+                      ))}
+                  </select>
+                )
+              )}
+
               <button
                 type="button"
                 onClick={() => {
-                  setEditingProductForModal(null);
-                  setIsProductModalOpen(true);
+                  setIsNotificationsOpen(true);
+                  void refreshNotifications(true);
                 }}
-                className="px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-2"
+                aria-label="Central de notificações"
+                title="Notificações"
+                className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
-                <i className="fa-solid fa-box-open text-xs" aria-hidden="true" />
-                <span className="hidden sm:inline">Produtos</span>
+                <i className="fa-solid fa-bell text-sm" aria-hidden="true" />
+                {unreadNotificationsCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                    {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+                  </span>
+                )}
               </button>
+
+              <button
+                type="button"
+                onClick={() => setIsSettingsModalOpen(true)}
+                aria-label="Configurações comerciais e operadores"
+                title="Configurações & Operadores"
+                className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              >
+                <i className="fa-solid fa-gear text-sm" aria-hidden="true" />
+              </button>
+
+              {(!activeOperator || activeOperator.canManageProducts) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingProductForModal(null);
+                    setIsProductModalOpen(true);
+                  }}
+                  className="px-3 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+                >
+                  <i className="fa-solid fa-box-open text-xs" aria-hidden="true" />
+                  <span className="hidden sm:inline">Produtos</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1012,10 +1515,10 @@ export default function App() {
                 }}
                 aria-label="Banco de dados, migração e backup"
                 title="Migração e Backup"
-                className="px-3 py-2 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-2"
+                className="px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
               >
                 <i className="fa-solid fa-database text-xs" aria-hidden="true" />
-                <span className="hidden md:inline">Backup</span>
+                <span className="hidden 2xl:inline">Backup</span>
               </button>
 
               <button
@@ -1198,16 +1701,18 @@ export default function App() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
                     {filteredProducts.map((product) => {
                       const isOutOfStock = product.stock <= 0;
+                      const isComboExpired = Boolean(product.comboExpired);
+                      const isUnavailable = isOutOfStock || isComboExpired;
                       const inCartQty = cartQtyMap.get(product.id) ?? 0;
 
                       return (
                         <div
                           key={product.id}
                           onClick={() => {
-                            if (!isOutOfStock) addProductToCart(product);
+                            if (!isUnavailable) addProductToCart(product);
                           }}
                           className={`group rounded-xl border p-4 flex flex-col justify-between gap-4 transition-colors ${
-                            isOutOfStock
+                            isUnavailable
                               ? 'border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/50 opacity-75 cursor-not-allowed'
                               : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-[#10B981] dark:hover:border-[#10B981] cursor-pointer'
                           }`}
@@ -1216,6 +1721,7 @@ export default function App() {
                             <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                               <span className="truncate">
                                 {product.category}
+                                {product.isKit && ' · Kit'}
                                 {(product.sku || product.barcode) && (
                                   <>
                                     <span aria-hidden="true"> · </span>
@@ -1232,9 +1738,25 @@ export default function App() {
                               )}
                             </div>
 
-                            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
-                              {product.name}
-                            </h3>
+                            <div className="flex items-start gap-2.5">
+                              {product.imageDataUrl && (
+                                <img
+                                  src={product.imageDataUrl}
+                                  alt={product.name}
+                                  className="h-11 w-11 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                                />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
+                                  {product.name}
+                                </h3>
+                                {isComboExpired && (
+                                  <span className="inline-block mt-1 px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950/60 text-[#EF4444] text-[10px] font-semibold">
+                                    Combo Expirado
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
 
                           <div className="flex items-end justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800/80">
@@ -1244,7 +1766,7 @@ export default function App() {
                               </p>
                               <p
                                 className={`text-xs tabular-nums mt-0.5 flex items-center gap-1.5 ${
-                                  isOutOfStock
+                                  isUnavailable
                                     ? 'text-[#EF4444] font-semibold'
                                     : product.stockStatus === 'low' ||
                                         ((product.minStock ?? 0) === 0 && product.stock <= 5)
@@ -1252,7 +1774,12 @@ export default function App() {
                                       : 'text-slate-500 dark:text-slate-400'
                                 }`}
                               >
-                                {isOutOfStock ? (
+                                {isComboExpired ? (
+                                  <>
+                                    <i className="fa-solid fa-calendar-xmark text-[11px]" aria-hidden="true" />
+                                    <span>Fora da vigência</span>
+                                  </>
+                                ) : isOutOfStock ? (
                                   <>
                                     <i className="fa-solid fa-ban text-[11px]" aria-hidden="true" />
                                     <span>Esgotado</span>
@@ -1268,7 +1795,7 @@ export default function App() {
 
                             <button
                               type="button"
-                              disabled={isOutOfStock}
+                              disabled={isUnavailable}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 addProductToCart(product);
@@ -1297,6 +1824,9 @@ export default function App() {
               summary={inventorySummary}
               movements={stockMovements}
               isLoading={isLoadingData}
+              activeOperatorName={activeOperatorName}
+              activeOperator={activeOperator}
+              commercialSettings={commercialSettings}
               onOpenNewProduct={() => {
                 setEditingProductForModal(null);
                 setIsProductModalOpen(true);
@@ -1305,7 +1835,11 @@ export default function App() {
                 setEditingProductForModal(prod);
                 setIsProductModalOpen(true);
               }}
-              onOpenMovementModal={(productId = null, movementType = 'entry', referenceMovement = null) => {
+              onOpenMovementModal={(
+                productId = null,
+                movementType = 'entry',
+                referenceMovement = null
+              ) => {
                 setMovementModalContext({
                   productId: productId ?? null,
                   movementType,
@@ -1316,6 +1850,9 @@ export default function App() {
               onOpenHistoryModal={(prod) => setHistoryModalProduct(prod)}
               onToggleProductActive={handleToggleProductActive}
               onHardDeleteProduct={handleHardDeleteProduct}
+              onDataChanged={loadDatabaseState}
+              onPrintDocument={handlePrintDocument}
+              onNotify={(type, msg) => addToast(type, msg)}
             />
           ) : activeTab === 'purchases' ? (
             <PurchasesWorkspace
@@ -1326,15 +1863,28 @@ export default function App() {
             />
           ) : activeTab === 'cash_finance' ? (
             <CashAndFinancialWorkspace
+              products={products}
+              operators={operators}
+              activeOperator={activeOperator}
               onNotify={(type, msg) => addToast(type, msg)}
               onCashStatusChange={setIsCashSessionOpen}
             />
           ) : (
-            <SalesHistory sales={sales} onPrintReceipt={handlePrintReceipt} />
+            <SalesHistory
+              sales={sales}
+              products={products}
+              activeOperatorName={activeOperatorName}
+              activeOperator={activeOperator}
+              onPrintReceipt={handlePrintReceipt}
+              onPrintDocument={handlePrintDocument}
+              onSalesChanged={refreshSalesAndInventory}
+              onCustomersChanged={refreshCustomers}
+              onNotify={(type, msg) => addToast(type, msg)}
+            />
           )}
         </main>
 
-        {/* Mobile Sticky Cart Summary Bar (<= 15% mobile viewport height) */}
+        {/* Mobile Sticky Cart Summary Bar */}
         {activeTab === 'pos' && (
           <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2.5 shadow-lg">
             <div className="flex items-center justify-between gap-3">
@@ -1408,11 +1958,12 @@ export default function App() {
           </div>
         )}
 
-        {/* Modals & Toasts */}
+        {/* Modals, Drawers & Toasts */}
         <ProductModal
           isOpen={isProductModalOpen}
           products={products}
           initialEditProduct={editingProductForModal}
+          activeOperator={activeOperator}
           onClose={() => {
             setIsProductModalOpen(false);
             setEditingProductForModal(null);
@@ -1458,7 +2009,20 @@ export default function App() {
           discountPercent={discountPercent}
           total={total}
           isSubmitting={isSubmittingSale}
-          onClose={() => setIsCheckoutModalOpen(false)}
+          customers={customers}
+          selectedCustomerId={selectedCustomerId}
+          onSelectCustomerId={setSelectedCustomerId}
+          onCustomerCreated={(created) => {
+            setCustomers((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+          }}
+          promotionEvaluation={promoEvaluation}
+          activeOperator={activeOperator}
+          expiredBatchError={expiredBatchCheckoutError}
+          onClearExpiredBatchError={() => setExpiredBatchCheckoutError(null)}
+          onClose={() => {
+            setExpiredBatchCheckoutError(null);
+            setIsCheckoutModalOpen(false);
+          }}
           onConfirmSale={handleConfirmSale}
         />
 
@@ -1478,11 +2042,93 @@ export default function App() {
           onNotify={(type, msg) => addToast(type, msg)}
         />
 
+        <SettingsOperatorsModal
+          isOpen={isSettingsModalOpen}
+          initialSettings={commercialSettings}
+          operators={operators}
+          activeOperatorId={activeOperator?.id ?? activeOperatorId}
+          activeOperator={activeOperator}
+          isAuthSessionMode={Boolean(authStatus?.hasPasswordUsers)}
+          onClose={() => setIsSettingsModalOpen(false)}
+          onSelectActiveOperator={(id) => {
+            handleSelectOperator(id);
+            const target = operators.find((o) => o.id === id);
+            if (target) {
+              addToast('info', `Operador ativo alterado para ${target.name}.`);
+            }
+          }}
+          onSettingsSaved={(saved) => setCommercialSettings(saved)}
+          onOperatorsChanged={refreshOperators}
+          onNotify={(type, msg) => addToast(type, msg)}
+        />
+
+        <NotificationsDrawer
+          isOpen={isNotificationsOpen}
+          notifications={notifications}
+          unreadCount={unreadNotificationsCount}
+          isSyncing={isSyncingNotifications}
+          activeOperator={activeOperator}
+          operators={operators}
+          onClose={() => setIsNotificationsOpen(false)}
+          onSync={async () => {
+            setIsSyncingNotifications(true);
+            await refreshNotifications(true);
+            setIsSyncingNotifications(false);
+          }}
+          onMarkRead={async (id, isRead) => {
+            await api.markNotificationRead(id, isRead);
+            await refreshNotifications(false);
+          }}
+          onMarkAllRead={async () => {
+            await api.markAllNotificationsRead();
+            await refreshNotifications(false);
+          }}
+          onDismiss={async (id) => {
+            await api.dismissNotification(id);
+            await refreshNotifications(false);
+          }}
+          onNavigate={handleNotificationNavigate}
+          onAnnouncementCreated={() => refreshNotifications(false)}
+          onNotify={(type, msg) => addToast(type, msg)}
+        />
+
+        {authStatus &&
+          !isCheckingAuth &&
+          ((authStatus.needsBootstrap && !authStatus.hasPasswordUsers) ||
+            (authStatus.hasPasswordUsers && !authenticatedOperator)) && (
+            <AuthGateModal
+              isOpen
+              authStatus={authStatus}
+              storeName={commercialSettings?.storeName || 'PDV Pessoal 2.0'}
+              onAuthenticated={(op) => {
+                setAuthenticatedOperator(op);
+                setActiveOperatorId(op.id);
+                setApiOperatorId(op.id);
+                setAuthStatus({
+                  needsBootstrap: false,
+                  hasPasswordUsers: true,
+                  sessionTtlHours: authStatus.sessionTtlHours,
+                });
+                void loadDatabaseState();
+              }}
+            />
+          )}
+
+        <ChangePasswordModal
+          isOpen={isChangePasswordOpen}
+          operatorName={activeOperatorName}
+          onClose={() => setIsChangePasswordOpen(false)}
+          onSuccess={() => addToast('success', 'Senha alterada com sucesso.')}
+        />
+
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </div>
 
       {/* 80mm Print Receipt Area */}
-      <ReceiptPrintView sale={receiptSale} />
+      <ReceiptPrintView sale={receiptSale} settings={commercialSettings} />
+
+      {/* A4 & 80mm Document Print Area */}
+      <DocumentPrintView document={printDocument} settings={commercialSettings} />
     </>
   );
 }

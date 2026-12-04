@@ -2,7 +2,9 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { DatabaseContext, DatabaseInstance } from '../db';
 import {
   accountsPayable,
+  batchMovements,
   payablePayments,
+  productBatches,
   productPriceHistory,
   products,
   purchaseItems,
@@ -15,6 +17,7 @@ import {
 import { AppError } from '../utils/errors';
 import { centsToReais } from '../utils/money';
 import { makeId } from './categories.service';
+import type { OperatorDTO } from './operators.service';
 import {
   getTodayLocalIsoDate,
   resolveEffectivePayableStatus,
@@ -421,6 +424,16 @@ async function preparePurchaseItemsAndTotals(
   return { preparedItems, subtotalCents, totalCents };
 }
 
+export interface ReceivePurchaseBatchInput {
+  productId: string;
+  batchNumber: string;
+  qty: number;
+  unitCostCents?: number | null;
+  manufactureDate?: string | null;
+  expiryDate: string;
+  notes?: string | null;
+}
+
 export interface ReceivePurchaseOptions {
   receivedAt?: string;
   paymentMode?: 'cash' | 'installments';
@@ -429,6 +442,8 @@ export interface ReceivePurchaseOptions {
   installments?: { dueDate: string; amountCents: number }[];
   payCashNow?: boolean;
   cashPaymentMethod?: string;
+  batches?: ReceivePurchaseBatchInput[];
+  actor?: OperatorDTO | null;
   idempotencyKey?: string | null;
 }
 
@@ -512,6 +527,9 @@ async function executeReceivePurchaseInTx(
   }
 
   // Update stock, create stock movements, and record acquisition cost + price history
+  const itemQtyByProduct = new Map<string, number>();
+  const unitCostByProduct = new Map<string, number>();
+
   for (const item of items) {
     const prodRows = await tx
       .select()
@@ -533,6 +551,8 @@ async function executeReceivePurchaseInTx(
 
     // Net unit acquisition cost in integer cents
     const acquisitionUnitCostCents = Math.round(item.lineTotalCents / item.qty);
+    itemQtyByProduct.set(prod.id, (itemQtyByProduct.get(prod.id) ?? 0) + item.qty);
+    unitCostByProduct.set(prod.id, acquisitionUnitCostCents);
     const costChanged = prod.costPriceCents !== acquisitionUnitCostCents;
 
     await tx
@@ -567,6 +587,98 @@ async function executeReceivePurchaseInTx(
         previousCostPriceCents: prod.costPriceCents,
         newCostPriceCents: acquisitionUnitCostCents,
         reason: `Custo de aquisição atualizado no recebimento da compra ${current.documentNumber || purchaseId}`,
+        createdAt: receivedAt,
+      });
+    }
+  }
+
+  // Register batches informed during purchase receipt
+  if (options.batches && options.batches.length > 0) {
+    const batchQtyByProduct = new Map<string, number>();
+    for (const b of options.batches) {
+      batchQtyByProduct.set(
+        b.productId,
+        (batchQtyByProduct.get(b.productId) ?? 0) + b.qty
+      );
+    }
+
+    for (const [productId, totalBatchQty] of batchQtyByProduct.entries()) {
+      const purchasedQty = itemQtyByProduct.get(productId);
+      if (!purchasedQty) {
+        throw new AppError(
+          400,
+          'BATCH_PRODUCT_NOT_IN_PURCHASE',
+          `Produto "${productId}" informado nos lotes não faz parte desta compra.`
+        );
+      }
+      if (totalBatchQty > purchasedQty) {
+        throw new AppError(
+          400,
+          'INVALID_BATCH_QTY',
+          `A soma das quantidades nos lotes (${totalBatchQty}) excede a quantidade comprada (${purchasedQty}).`
+        );
+      }
+    }
+
+    for (const b of options.batches) {
+      const trimmedBatch = b.batchNumber.trim();
+      const dupBatch = await tx
+        .select({ id: productBatches.id })
+        .from(productBatches)
+        .where(
+          and(
+            eq(productBatches.productId, b.productId),
+            eq(productBatches.batchNumber, trimmedBatch)
+          )
+        )
+        .limit(1);
+
+      if (dupBatch.length > 0) {
+        throw new AppError(
+          409,
+          'DUPLICATE_BATCH_NUMBER',
+          `Lote "${trimmedBatch}" já está cadastrado para este produto.`
+        );
+      }
+
+      const batchId = makeId('lote');
+      const batchCostCents = b.unitCostCents ?? unitCostByProduct.get(b.productId) ?? null;
+
+      await tx
+        .update(products)
+        .set({ trackBatches: true, updatedAt: now })
+        .where(eq(products.id, b.productId));
+
+      await tx.insert(productBatches).values({
+        id: batchId,
+        productId: b.productId,
+        batchNumber: trimmedBatch,
+        qty: b.qty,
+        initialQty: b.qty,
+        unitCostCents: batchCostCents,
+        manufactureDate: b.manufactureDate ?? null,
+        expiryDate: b.expiryDate,
+        supplierId: current.supplierId,
+        purchaseId,
+        notes: b.notes ?? `Entrada na compra ${current.documentNumber || purchaseId}`,
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await tx.insert(batchMovements).values({
+        id: makeId('bmov'),
+        batchId,
+        productId: b.productId,
+        movementType: 'entry',
+        qtyDelta: b.qty,
+        previousQty: 0,
+        newQty: b.qty,
+        referenceType: 'purchase',
+        referenceId: purchaseId,
+        reason: `Recebimento da compra ${current.documentNumber || purchaseId}`,
+        operatorId: options.actor?.id ?? null,
+        operatorName: options.actor?.name ?? null,
         createdAt: receivedAt,
       });
     }
@@ -675,6 +787,8 @@ export async function createPurchase(
     payCashNow?: boolean;
     cashPaymentMethod?: string;
     installments?: { dueDate: string; amountCents: number }[];
+    batches?: ReceivePurchaseBatchInput[];
+    actor?: OperatorDTO | null;
     idempotencyKey?: string | null;
   }
 ): Promise<PurchaseDTO> {
@@ -769,6 +883,8 @@ export async function createPurchase(
         installments: input.installments,
         payCashNow: input.payCashNow,
         cashPaymentMethod: input.cashPaymentMethod,
+        batches: input.batches,
+        actor: input.actor,
         idempotencyKey: input.idempotencyKey,
       });
     }

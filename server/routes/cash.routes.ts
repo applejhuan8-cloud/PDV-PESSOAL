@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { resolveEffectiveActor } from '../middleware/auth';
 import {
   closeCashSession,
   createCashMovement,
@@ -96,6 +97,7 @@ export function createCashRouter(ctx: DatabaseContext): Router {
   router.post('/open', async (req, res, next) => {
     try {
       const parsed = cashSessionOpenSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canOpenCloseCash');
       const result = await openCashSession(ctx, parsed);
       res.status(result.deduplicated ? 200 : 201).json(result);
     } catch (err) {
@@ -106,6 +108,7 @@ export function createCashRouter(ctx: DatabaseContext): Router {
   router.post('/:id/movements', async (req, res, next) => {
     try {
       const parsed = cashMovementCreateSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canOpenCloseCash');
       const result = await createCashMovement(ctx, req.params.id, parsed);
       res.status(result.deduplicated ? 200 : 201).json(result);
     } catch (err) {
@@ -116,6 +119,7 @@ export function createCashRouter(ctx: DatabaseContext): Router {
   router.post('/:id/close', async (req, res, next) => {
     try {
       const parsed = cashSessionCloseSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canOpenCloseCash');
       const result = await closeCashSession(ctx, req.params.id, parsed);
       res.status(200).json(result);
     } catch (err) {

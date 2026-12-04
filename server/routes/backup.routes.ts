@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { resolveEffectiveActor } from '../middleware/auth';
 import {
   exportDatabaseBackup,
   restoreDatabaseBackup,
@@ -10,8 +11,9 @@ import { backupFileSchema, restoreRequestSchema } from '../validation/schemas';
 export function createBackupRouter(ctx: DatabaseContext): Router {
   const router = Router();
 
-  router.get('/export', async (_req, res, next) => {
+  router.get('/export', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageSettings');
       const backup = await exportDatabaseBackup(ctx);
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader(
@@ -24,8 +26,9 @@ export function createBackupRouter(ctx: DatabaseContext): Router {
     }
   });
 
-  router.post('/validate', (req, res, next) => {
+  router.post('/validate', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageSettings');
       const parsed = backupFileSchema.parse(req.body);
       verifyBackupReferentialIntegrity(parsed);
       res.json({
@@ -52,6 +55,22 @@ export function createBackupRouter(ctx: DatabaseContext): Router {
           cashSessions: (parsed.data.cashSessions ?? []).length,
           cashMovements: (parsed.data.cashMovements ?? []).length,
           financialEntries: (parsed.data.financialEntries ?? []).length,
+          operators: (parsed.data.operators ?? []).length,
+          customers: (parsed.data.customers ?? []).length,
+          customerReceivables: (parsed.data.customerReceivables ?? []).length,
+          customerReceivableReversals: (parsed.data.customerReceivableReversals ?? []).length,
+          receivableRenegotiations: (parsed.data.receivableRenegotiations ?? []).length,
+          customerInteractions: (parsed.data.customerInteractions ?? []).length,
+          customerCreditLimitLogs: (parsed.data.customerCreditLimitLogs ?? []).length,
+          promotions: (parsed.data.promotions ?? []).length,
+          saleReturns: (parsed.data.saleReturns ?? []).length,
+          saleCancellations: (parsed.data.saleCancellations ?? []).length,
+          inventoryCounts: (parsed.data.inventoryCounts ?? []).length,
+          productBatches: (parsed.data.productBatches ?? []).length,
+          batchMovements: (parsed.data.batchMovements ?? []).length,
+          salesGoals: (parsed.data.salesGoals ?? []).length,
+          commissionRules: (parsed.data.commissionRules ?? []).length,
+          salesCommissions: (parsed.data.salesCommissions ?? []).length,
         },
       });
     } catch (err) {
@@ -61,6 +80,7 @@ export function createBackupRouter(ctx: DatabaseContext): Router {
 
   router.post('/restore', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageSettings');
       const parsed = restoreRequestSchema.parse(req.body);
       const result = await restoreDatabaseBackup(ctx, parsed.backup);
       res.json(result);

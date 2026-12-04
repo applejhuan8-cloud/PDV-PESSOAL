@@ -4,7 +4,7 @@ import { createApp } from './app';
 import { closeActiveDatabase, getDatabase } from './db';
 
 const isProduction = process.env.NODE_ENV === 'production';
-const HOST = '127.0.0.1';
+const HOST = process.env.HOST || '0.0.0.0';
 const PORT = Number(process.env.PORT || (isProduction ? 3000 : 3001));
 
 export async function startApiServer(options?: {

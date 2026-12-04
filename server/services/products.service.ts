@@ -1,7 +1,8 @@
-import { and, desc, eq, ilike, ne, or } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, ne, or } from 'drizzle-orm';
 import type { DatabaseContext } from '../db';
 import {
   categories,
+  productKitItems,
   productPriceHistory,
   products,
   saleItems,
@@ -14,8 +15,22 @@ import {
   centsToReais,
 } from '../utils/money';
 import { ensureCategoryByName, makeId } from './categories.service';
+import { toLocalIsoDate } from './cash.service';
 
 export type StockStatus = 'ok' | 'low' | 'out';
+
+export interface ProductKitComponentDTO {
+  id: string;
+  kitProductId: string;
+  componentProductId: string;
+  componentName: string;
+  componentSku: string;
+  componentUnit: string;
+  componentStock: number;
+  componentCostPriceCents: number | null;
+  componentSalePriceCents: number;
+  qty: number;
+}
 
 export interface ProductDTO {
   id: string;
@@ -36,6 +51,13 @@ export interface ProductDTO {
   minStock: number;
   unit: string;
   active: boolean;
+  isKit: boolean;
+  trackBatches: boolean;
+  imageDataUrl: string | null;
+  comboValidFrom: string | null;
+  comboValidTo: string | null;
+  comboExpired: boolean;
+  kitComponents: ProductKitComponentDTO[];
   stockStatus: StockStatus;
   createdAt: string;
   updatedAt: string;
@@ -78,17 +100,122 @@ export function resolveStockStatus(stock: number, minStock: number): StockStatus
   return 'ok';
 }
 
+export function computeEan13CheckDigit(twelveDigits: string): string {
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    const digit = Number(twelveDigits[i]);
+    sum += i % 2 === 0 ? digit : digit * 3;
+  }
+  const mod = sum % 10;
+  return mod === 0 ? '0' : String(10 - mod);
+}
+
+export async function generateUniqueBarcode(
+  ctx: DatabaseContext
+): Promise<{ barcode: string; suggestedSku: string }> {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const randomNine = String(Math.floor(100000000 + Math.random() * 900000000));
+    const base12 = `200${randomNine}`;
+    const candidate = `${base12}${computeEan13CheckDigit(base12)}`;
+    const existing = await ctx.db
+      .select({ id: products.id })
+      .from(products)
+      .where(eq(products.barcode, candidate))
+      .limit(1);
+    if (existing.length === 0) {
+      return {
+        barcode: candidate,
+        suggestedSku: `SKU-${randomNine.slice(0, 6)}`,
+      };
+    }
+  }
+  throw new AppError(
+    500,
+    'BARCODE_GEN_FAILED',
+    'Não foi possível gerar um código de barras interno único.'
+  );
+}
+
+async function loadKitComponentsMap(
+  executor: DatabaseContext['db'],
+  kitIds: string[]
+): Promise<Map<string, ProductKitComponentDTO[]>> {
+  const result = new Map<string, ProductKitComponentDTO[]>();
+  if (kitIds.length === 0) return result;
+
+  const kitRows = await executor
+    .select()
+    .from(productKitItems)
+    .where(inArray(productKitItems.kitProductId, kitIds));
+
+  if (kitRows.length === 0) return result;
+
+  const compIds = Array.from(new Set(kitRows.map((k) => k.componentProductId)));
+  const compProds = await executor
+    .select()
+    .from(products)
+    .where(inArray(products.id, compIds));
+  const compMap = new Map(compProds.map((p) => [p.id, p]));
+
+  for (const k of kitRows) {
+    const comp = compMap.get(k.componentProductId);
+    if (!comp) continue;
+    const list = result.get(k.kitProductId) ?? [];
+    list.push({
+      id: k.id,
+      kitProductId: k.kitProductId,
+      componentProductId: k.componentProductId,
+      componentName: comp.name,
+      componentSku: comp.sku ?? '',
+      componentUnit: comp.unit,
+      componentStock: comp.stock,
+      componentCostPriceCents: comp.costPriceCents,
+      componentSalePriceCents: comp.salePriceCents,
+      qty: k.qty,
+    });
+    result.set(k.kitProductId, list);
+  }
+
+  return result;
+}
+
 function mapProductRow(
   row: typeof products.$inferSelect,
-  categoryName: string | null
+  categoryName: string | null,
+  kitComponents: ProductKitComponentDTO[] = []
 ): ProductDTO {
+  let effectiveStock = row.stock;
+  let effectiveCostCents = row.costPriceCents;
+
+  if (row.isKit && kitComponents.length > 0) {
+    effectiveStock = Math.min(
+      ...kitComponents.map((c) => Math.floor(c.componentStock / c.qty))
+    );
+    const allHaveCost = kitComponents.every((c) => c.componentCostPriceCents !== null);
+    if (allHaveCost) {
+      effectiveCostCents = kitComponents.reduce(
+        (acc, c) => acc + (c.componentCostPriceCents ?? 0) * c.qty,
+        0
+      );
+    }
+  } else if (row.isKit) {
+    effectiveStock = 0;
+  }
+
   const grossProfitPerUnitCents = calculateGrossProfitPerUnitCents(
     row.salePriceCents,
-    row.costPriceCents
+    effectiveCostCents
   );
   const profitMarginPercent = calculateProfitMarginPercent(
     row.salePriceCents,
-    row.costPriceCents
+    effectiveCostCents
+  );
+
+  const todayIso = toLocalIsoDate(new Date());
+  const comboExpired = Boolean(
+    row.isKit &&
+      ((row.comboValidFrom && todayIso < row.comboValidFrom) ||
+        (row.comboValidTo && todayIso > row.comboValidTo))
   );
 
   return {
@@ -101,17 +228,24 @@ function mapProductRow(
     category: categoryName ?? 'Geral',
     salePriceCents: row.salePriceCents,
     price: centsToReais(row.salePriceCents),
-    costPriceCents: row.costPriceCents,
-    costPrice: row.costPriceCents !== null ? centsToReais(row.costPriceCents) : null,
+    costPriceCents: effectiveCostCents,
+    costPrice: effectiveCostCents !== null ? centsToReais(effectiveCostCents) : null,
     grossProfitPerUnitCents,
     grossProfitPerUnit:
       grossProfitPerUnitCents !== null ? centsToReais(grossProfitPerUnitCents) : null,
     profitMarginPercent,
-    stock: row.stock,
+    stock: effectiveStock,
     minStock: row.minStock,
     unit: row.unit,
     active: row.active,
-    stockStatus: resolveStockStatus(row.stock, row.minStock),
+    isKit: row.isKit,
+    trackBatches: row.trackBatches,
+    imageDataUrl: row.imageDataUrl ?? null,
+    comboValidFrom: row.comboValidFrom ?? null,
+    comboValidTo: row.comboValidTo ?? null,
+    comboExpired,
+    kitComponents,
+    stockStatus: resolveStockStatus(effectiveStock, row.minStock),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -125,6 +259,7 @@ export async function listProducts(
     search?: string;
     category?: string;
     stockStatus?: 'all' | StockStatus;
+    isKit?: boolean;
   } = {}
 ): Promise<ProductDTO[]> {
   const conditions = [];
@@ -135,6 +270,10 @@ export async function listProducts(
     conditions.push(eq(products.active, true));
   } else if (statusMode === 'inactive') {
     conditions.push(eq(products.active, false));
+  }
+
+  if (options.isKit !== undefined) {
+    conditions.push(eq(products.isKit, options.isKit));
   }
 
   if (options.search && options.search.trim().length > 0) {
@@ -154,7 +293,12 @@ export async function listProducts(
     .where(conditions.length > 0 ? and(...conditions) : undefined)
     .orderBy(desc(products.createdAt), products.name);
 
-  let mapped = rows.map((r) => mapProductRow(r.product, r.categoryName));
+  const kitIds = rows.filter((r) => r.product.isKit).map((r) => r.product.id);
+  const kitMap = await loadKitComponentsMap(ctx.db, kitIds);
+
+  let mapped = rows.map((r) =>
+    mapProductRow(r.product, r.categoryName, kitMap.get(r.product.id) ?? [])
+  );
 
   if (options.category && options.category !== 'Todos') {
     mapped = mapped.filter((p) => p.category === options.category);
@@ -182,13 +326,23 @@ export async function getProductById(ctx: DatabaseContext, id: string): Promise<
     throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Produto não encontrado.');
   }
 
-  return mapProductRow(rows[0].product, rows[0].categoryName);
+  const kitMap = rows[0].product.isKit
+    ? await loadKitComponentsMap(ctx.db, [id])
+    : new Map<string, ProductKitComponentDTO[]>();
+
+  return mapProductRow(
+    rows[0].product,
+    rows[0].categoryName,
+    kitMap.get(id) ?? []
+  );
 }
 
 export async function getInventorySummary(
   ctx: DatabaseContext
 ): Promise<InventorySummaryDTO> {
   const rows = await ctx.db.select().from(products);
+  const kitIds = rows.filter((r) => r.isKit).map((r) => r.id);
+  const kitMap = await loadKitComponentsMap(ctx.db, kitIds);
 
   let activeProducts = 0;
   let inactiveProducts = 0;
@@ -203,19 +357,24 @@ export async function getInventorySummary(
   for (const row of rows) {
     if (row.active) {
       activeProducts += 1;
-      totalUnitsInStock += row.stock;
-      estimatedInventorySaleCents += row.stock * row.salePriceCents;
+      const mapped = mapProductRow(row, null, kitMap.get(row.id) ?? []);
 
-      if (row.costPriceCents !== null) {
-        knownCostProductsCount += 1;
-        estimatedInventoryCostCents += row.stock * row.costPriceCents;
+      if (!row.isKit) {
+        totalUnitsInStock += mapped.stock;
+        estimatedInventorySaleCents += mapped.stock * mapped.salePriceCents;
+        if (mapped.costPriceCents !== null) {
+          knownCostProductsCount += 1;
+          estimatedInventoryCostCents += mapped.stock * mapped.costPriceCents;
+        } else {
+          unknownCostProductsCount += 1;
+        }
       } else {
-        unknownCostProductsCount += 1;
+        if (mapped.costPriceCents !== null) knownCostProductsCount += 1;
+        else unknownCostProductsCount += 1;
       }
 
-      const st = resolveStockStatus(row.stock, row.minStock);
-      if (st === 'out') outOfStockCount += 1;
-      if (st === 'low') lowStockCount += 1;
+      if (mapped.stockStatus === 'out') outOfStockCount += 1;
+      if (mapped.stockStatus === 'low') lowStockCount += 1;
     } else {
       inactiveProducts += 1;
     }
@@ -237,6 +396,76 @@ export async function getInventorySummary(
   };
 }
 
+async function validateAndResolveKitComponents(
+  tx: DatabaseContext['db'],
+  kitProductId: string,
+  components: { componentProductId: string; qty: number }[]
+): Promise<{
+  merged: { componentProductId: string; qty: number }[];
+  computedCostCents: number | null;
+}> {
+  if (components.length === 0) {
+    throw new AppError(
+      400,
+      'KIT_COMPONENTS_REQUIRED',
+      'Um kit/combo deve possuir ao menos um produto componente.'
+    );
+  }
+
+  const mergedMap = new Map<string, number>();
+  for (const c of components) {
+    if (c.componentProductId === kitProductId) {
+      throw new AppError(
+        400,
+        'KIT_SELF_REFERENCE',
+        'Um kit não pode conter a si mesmo como componente.'
+      );
+    }
+    mergedMap.set(c.componentProductId, (mergedMap.get(c.componentProductId) ?? 0) + c.qty);
+  }
+
+  const compIds = Array.from(mergedMap.keys());
+  const compRows = await tx
+    .select()
+    .from(products)
+    .where(inArray(products.id, compIds));
+
+  if (compRows.length !== compIds.length) {
+    throw new AppError(
+      404,
+      'KIT_COMPONENT_NOT_FOUND',
+      'Um ou mais produtos componentes do kit não foram encontrados.'
+    );
+  }
+
+  let allCosted = true;
+  let totalCostCents = 0;
+
+  for (const comp of compRows) {
+    if (comp.isKit) {
+      throw new AppError(
+        400,
+        'KIT_NESTING_NOT_ALLOWED',
+        `O produto "${comp.name}" já é um kit e não pode ser componente de outro kit.`
+      );
+    }
+    const qty = mergedMap.get(comp.id) ?? 1;
+    if (comp.costPriceCents === null) {
+      allCosted = false;
+    } else {
+      totalCostCents += comp.costPriceCents * qty;
+    }
+  }
+
+  return {
+    merged: Array.from(mergedMap.entries()).map(([componentProductId, qty]) => ({
+      componentProductId,
+      qty,
+    })),
+    computedCostCents: allCosted ? totalCostCents : null,
+  };
+}
+
 export async function createProduct(
   ctx: DatabaseContext,
   input: {
@@ -253,9 +482,24 @@ export async function createProduct(
     minStock: number;
     unit: string;
     active: boolean;
+    isKit?: boolean;
+    trackBatches?: boolean;
+    imageDataUrl?: string | null;
+    comboValidFrom?: string | null;
+    comboValidTo?: string | null;
+    kitComponents?: { componentProductId: string; qty: number }[];
     priceReason?: string;
   }
 ): Promise<ProductDTO> {
+  const comboFrom = input.isKit ? (input.comboValidFrom ?? null) : null;
+  const comboTo = input.isKit ? (input.comboValidTo ?? null) : null;
+  if (comboFrom && comboTo && comboFrom > comboTo) {
+    throw new AppError(
+      400,
+      'INVALID_COMBO_DATES',
+      'Data inicial de validade do combo não pode ser maior que a data final.'
+    );
+  }
   return ctx.db.transaction(async (tx) => {
     const normalizedBarcode =
       input.barcode && input.barcode.trim() !== '' ? input.barcode.trim() : null;
@@ -312,6 +556,24 @@ export async function createProduct(
 
     const id = input.id ?? makeId('prod');
     const now = new Date();
+    const isKit = Boolean(input.isKit);
+    const trackBatches = isKit ? false : Boolean(input.trackBatches);
+
+    let resolvedCostPriceCents = input.costPriceCents ?? null;
+    let resolvedKitItems: { componentProductId: string; qty: number }[] = [];
+
+    if (isKit) {
+      const kitValidated = await validateAndResolveKitComponents(
+        tx,
+        id,
+        input.kitComponents ?? []
+      );
+      resolvedKitItems = kitValidated.merged;
+      if (kitValidated.computedCostCents !== null) {
+        resolvedCostPriceCents = kitValidated.computedCostCents;
+      }
+    }
+
     const normalizedDescription =
       input.description && input.description.trim() !== ''
         ? input.description.trim()
@@ -327,15 +589,32 @@ export async function createProduct(
         description: normalizedDescription,
         categoryId: resolvedCategoryId,
         salePriceCents: input.salePriceCents,
-        costPriceCents: input.costPriceCents ?? null,
-        stock: input.stock,
+        costPriceCents: resolvedCostPriceCents,
+        stock: isKit ? 0 : input.stock,
         minStock: input.minStock,
         unit: input.unit.trim() || 'un',
         active: input.active,
+        isKit,
+        trackBatches,
+        imageDataUrl: input.imageDataUrl ?? null,
+        comboValidFrom: comboFrom,
+        comboValidTo: comboTo,
         createdAt: now,
         updatedAt: now,
       })
       .returning();
+
+    if (isKit && resolvedKitItems.length > 0) {
+      await tx.insert(productKitItems).values(
+        resolvedKitItems.map((comp) => ({
+          id: makeId('kit'),
+          kitProductId: id,
+          componentProductId: comp.componentProductId,
+          qty: comp.qty,
+          createdAt: now,
+        }))
+      );
+    }
 
     await tx.insert(productPriceHistory).values({
       id: makeId('prc'),
@@ -349,7 +628,7 @@ export async function createProduct(
       createdAt: now,
     });
 
-    if (created.stock > 0) {
+    if (!isKit && created.stock > 0) {
       await tx.insert(stockMovements).values({
         id: makeId('mov'),
         productId: created.id,
@@ -364,7 +643,11 @@ export async function createProduct(
       });
     }
 
-    return mapProductRow(created, resolvedCategoryName);
+    const kitMap = isKit
+      ? await loadKitComponentsMap(tx, [created.id])
+      : new Map<string, ProductKitComponentDTO[]>();
+
+    return mapProductRow(created, resolvedCategoryName, kitMap.get(created.id) ?? []);
   });
 }
 
@@ -384,6 +667,12 @@ export async function updateProduct(
     minStock?: number;
     unit?: string;
     active?: boolean;
+    isKit?: boolean;
+    trackBatches?: boolean;
+    imageDataUrl?: string | null;
+    comboValidFrom?: string | null;
+    comboValidTo?: string | null;
+    kitComponents?: { componentProductId: string; qty: number }[];
     stockNote?: string;
     priceReason?: string;
   }
@@ -461,21 +750,75 @@ export async function updateProduct(
     }
 
     const now = new Date();
-    const nextStock = input.stock !== undefined ? input.stock : current.stock;
+    const nextIsKit = input.isKit !== undefined ? input.isKit : current.isKit;
+    const nextTrackBatches = nextIsKit
+      ? false
+      : input.trackBatches !== undefined
+        ? input.trackBatches
+        : current.trackBatches;
+
+    let nextCostPriceCents =
+      input.costPriceCents !== undefined ? input.costPriceCents : current.costPriceCents;
+
+    if (nextIsKit && input.kitComponents !== undefined) {
+      const kitValidated = await validateAndResolveKitComponents(
+        tx,
+        id,
+        input.kitComponents
+      );
+      await tx.delete(productKitItems).where(eq(productKitItems.kitProductId, id));
+      await tx.insert(productKitItems).values(
+        kitValidated.merged.map((comp) => ({
+          id: makeId('kit'),
+          kitProductId: id,
+          componentProductId: comp.componentProductId,
+          qty: comp.qty,
+          createdAt: now,
+        }))
+      );
+      if (kitValidated.computedCostCents !== null) {
+        nextCostPriceCents = kitValidated.computedCostCents;
+      }
+    } else if (!nextIsKit && current.isKit) {
+      await tx.delete(productKitItems).where(eq(productKitItems.kitProductId, id));
+    }
+
+    const nextStock = nextIsKit
+      ? 0
+      : input.stock !== undefined
+        ? input.stock
+        : current.stock;
     if (nextStock < 0) {
       throw new AppError(400, 'NEGATIVE_STOCK', 'Estoque não pode ser negativo.');
     }
 
     const nextSalePriceCents =
       input.salePriceCents !== undefined ? input.salePriceCents : current.salePriceCents;
-    const nextCostPriceCents =
-      input.costPriceCents !== undefined ? input.costPriceCents : current.costPriceCents;
     const nextDescription =
       input.description !== undefined
         ? input.description && input.description.trim() !== ''
           ? input.description.trim()
           : null
         : current.description;
+
+    const nextComboFrom = nextIsKit
+      ? input.comboValidFrom !== undefined
+        ? input.comboValidFrom
+        : current.comboValidFrom
+      : null;
+    const nextComboTo = nextIsKit
+      ? input.comboValidTo !== undefined
+        ? input.comboValidTo
+        : current.comboValidTo
+      : null;
+
+    if (nextComboFrom && nextComboTo && nextComboFrom > nextComboTo) {
+      throw new AppError(
+        400,
+        'INVALID_COMBO_DATES',
+        'Data inicial de validade do combo não pode ser maior que a data final.'
+      );
+    }
 
     const [updated] = await tx
       .update(products)
@@ -491,6 +834,12 @@ export async function updateProduct(
         minStock: input.minStock !== undefined ? input.minStock : current.minStock,
         unit: input.unit !== undefined ? input.unit.trim() : current.unit,
         active: input.active !== undefined ? input.active : current.active,
+        isKit: nextIsKit,
+        trackBatches: nextTrackBatches,
+        imageDataUrl:
+          input.imageDataUrl !== undefined ? input.imageDataUrl : current.imageDataUrl,
+        comboValidFrom: nextComboFrom,
+        comboValidTo: nextComboTo,
         updatedAt: now,
       })
       .where(eq(products.id, id))
@@ -520,7 +869,7 @@ export async function updateProduct(
       });
     }
 
-    if (input.stock !== undefined && input.stock !== current.stock) {
+    if (!nextIsKit && input.stock !== undefined && input.stock !== current.stock) {
       const delta = input.stock - current.stock;
       await tx.insert(stockMovements).values({
         id: makeId('mov'),
@@ -546,7 +895,11 @@ export async function updateProduct(
       resolvedCategoryName = catRows[0]?.name ?? null;
     }
 
-    return mapProductRow(updated, resolvedCategoryName);
+    const kitMap = updated.isKit
+      ? await loadKitComponentsMap(tx, [updated.id])
+      : new Map<string, ProductKitComponentDTO[]>();
+
+    return mapProductRow(updated, resolvedCategoryName, kitMap.get(updated.id) ?? []);
   });
 }
 
@@ -557,7 +910,7 @@ export async function archiveOrDeleteProduct(
 ): Promise<{ product: ProductDTO | null; archived: boolean; physicallyDeleted: boolean }> {
   const existing = await getProductById(ctx, id);
 
-  const [hasSales, hasMovements] = await Promise.all([
+  const [hasSales, hasMovements, usedInKit] = await Promise.all([
     ctx.db
       .select({ id: saleItems.id })
       .from(saleItems)
@@ -568,11 +921,24 @@ export async function archiveOrDeleteProduct(
       .from(stockMovements)
       .where(eq(stockMovements.productId, id))
       .limit(1),
+    ctx.db
+      .select({ id: productKitItems.id })
+      .from(productKitItems)
+      .where(eq(productKitItems.componentProductId, id))
+      .limit(1),
   ]);
 
   const hasHistory = hasSales.length > 0 || hasMovements.length > 0;
 
   if (options.hard) {
+    if (usedInKit.length > 0) {
+      throw new AppError(
+        409,
+        'PRODUCT_IN_KIT',
+        'Produto faz parte de um ou mais kits/combos e não pode ser excluído fisicamente.'
+      );
+    }
+
     if (hasHistory) {
       throw new AppError(
         409,
@@ -581,7 +947,6 @@ export async function archiveOrDeleteProduct(
       );
     }
 
-    // Even when no sales/stock movements exist, product_price_history has ON DELETE RESTRICT
     const hasPriceHistory = await ctx.db
       .select({ id: productPriceHistory.id })
       .from(productPriceHistory)

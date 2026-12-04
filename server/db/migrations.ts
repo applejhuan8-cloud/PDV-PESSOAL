@@ -724,6 +724,926 @@ export const MIGRATIONS: MigrationDefinition[] = [
         EXECUTE FUNCTION pdv_protect_financial_entries();
     `,
   },
+  {
+    version: '0006',
+    name: 'advanced_operations_etapa05',
+    upSql: `
+      -- 1. Operadores e Permissões
+      CREATE TABLE IF NOT EXISTS operators (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'cashier',
+        pin_code TEXT,
+        can_cancel_sale BOOLEAN NOT NULL DEFAULT FALSE,
+        can_refund_sale BOOLEAN NOT NULL DEFAULT FALSE,
+        can_override_discount BOOLEAN NOT NULL DEFAULT FALSE,
+        max_discount_percent NUMERIC(5, 2) NOT NULL DEFAULT 10.00,
+        can_approve_inventory BOOLEAN NOT NULL DEFAULT FALSE,
+        can_manage_promotions BOOLEAN NOT NULL DEFAULT FALSE,
+        can_manage_settings BOOLEAN NOT NULL DEFAULT FALSE,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_operators_active ON operators (active);
+
+      INSERT INTO operators (
+        id, name, role, can_cancel_sale, can_refund_sale, can_override_discount,
+        max_discount_percent, can_approve_inventory, can_manage_promotions, can_manage_settings, active
+      ) VALUES
+        ('op_admin', 'Administrador', 'admin', TRUE, TRUE, TRUE, 100.00, TRUE, TRUE, TRUE, TRUE),
+        ('op_cashier', 'Operador Caixa', 'cashier', FALSE, FALSE, FALSE, 10.00, FALSE, FALSE, FALSE, TRUE)
+      ON CONFLICT (id) DO NOTHING;
+
+      -- 2. Clientes, Crédito em Loja e Crediário
+      CREATE TABLE IF NOT EXISTS customers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        document TEXT,
+        phone TEXT,
+        whatsapp TEXT,
+        email TEXT,
+        address TEXT,
+        notes TEXT,
+        credit_limit_cents INTEGER NOT NULL DEFAULT 0,
+        store_credit_cents INTEGER NOT NULL DEFAULT 0,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_customers_credit_limit_nonneg CHECK (credit_limit_cents >= 0),
+        CONSTRAINT chk_customers_store_credit_nonneg CHECK (store_credit_cents >= 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_customers_name ON customers (name);
+      CREATE INDEX IF NOT EXISTS idx_customers_active ON customers (active);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_document_unique
+        ON customers (document)
+        WHERE document IS NOT NULL AND document <> '';
+
+      CREATE TABLE IF NOT EXISTS customer_credit_ledger (
+        id TEXT PRIMARY KEY,
+        customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        entry_type TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL,
+        balance_after_cents INTEGER NOT NULL,
+        reference_type TEXT,
+        reference_id TEXT,
+        note TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_customer_credit_amount_pos CHECK (amount_cents > 0),
+        CONSTRAINT chk_customer_credit_bal_nonneg CHECK (balance_after_cents >= 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_customer_credit_ledger_cust ON customer_credit_ledger (customer_id);
+
+      -- 3. Evolução de Produtos (Kits e Lotes) e Vendas (Pós-Venda, Cliente, Operador, Descontos)
+      ALTER TABLE products ADD COLUMN IF NOT EXISTS is_kit BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE products ADD COLUMN IF NOT EXISTS track_batches BOOLEAN NOT NULL DEFAULT FALSE;
+
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS sale_number INTEGER;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL ON UPDATE CASCADE;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_name TEXT;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS operator_id TEXT;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS operator_name TEXT;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS promotion_discount_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS manual_discount_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS applied_promotions_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS returned_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS cancelled_by TEXT;
+      CREATE INDEX IF NOT EXISTS idx_sales_customer_id ON sales (customer_id);
+      CREATE INDEX IF NOT EXISTS idx_sales_sale_number ON sales (sale_number);
+
+      ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS returned_qty INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS promotion_discount_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS is_kit BOOLEAN NOT NULL DEFAULT FALSE;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'chk_sale_items_returned_bounds'
+        ) THEN
+          ALTER TABLE sale_items
+            ADD CONSTRAINT chk_sale_items_returned_bounds
+            CHECK (returned_qty >= 0 AND returned_qty <= qty);
+        END IF;
+      END $$;
+
+      -- Permitir 'refund' em cash_movements para estorno em dinheiro no caixa
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'chk_cash_movements_type'
+        ) THEN
+          ALTER TABLE cash_movements DROP CONSTRAINT chk_cash_movements_type;
+        END IF;
+        ALTER TABLE cash_movements
+          ADD CONSTRAINT chk_cash_movements_type
+          CHECK (movement_type IN ('supply', 'bleed', 'expense', 'withdrawal', 'adjustment', 'refund'));
+      END $$;
+
+      -- 4. Crediário (Contas a Receber de Clientes)
+      CREATE TABLE IF NOT EXISTS customer_receivables (
+        id TEXT PRIMARY KEY,
+        sale_id TEXT REFERENCES sales(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        installment_number INTEGER NOT NULL DEFAULT 1,
+        total_installments INTEGER NOT NULL DEFAULT 1,
+        description TEXT NOT NULL,
+        due_date TEXT NOT NULL,
+        original_amount_cents INTEGER NOT NULL,
+        paid_amount_cents INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        paid_at TIMESTAMPTZ,
+        notes TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_cust_rec_orig_nonneg CHECK (original_amount_cents >= 0),
+        CONSTRAINT chk_cust_rec_paid_nonneg CHECK (paid_amount_cents >= 0),
+        CONSTRAINT chk_cust_rec_paid_lte_orig CHECK (paid_amount_cents <= original_amount_cents)
+      );
+      CREATE INDEX IF NOT EXISTS idx_cust_receivables_customer_id ON customer_receivables (customer_id);
+      CREATE INDEX IF NOT EXISTS idx_cust_receivables_sale_id ON customer_receivables (sale_id);
+      CREATE INDEX IF NOT EXISTS idx_cust_receivables_due_date ON customer_receivables (due_date);
+      CREATE INDEX IF NOT EXISTS idx_cust_receivables_status ON customer_receivables (status);
+
+      CREATE TABLE IF NOT EXISTS customer_receivable_payments (
+        id TEXT PRIMARY KEY,
+        receivable_id TEXT NOT NULL REFERENCES customer_receivables(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        payment_date TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        method TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL,
+        note TEXT,
+        idempotency_key TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_cust_rec_payments_amount_pos CHECK (amount_cents > 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_cust_rec_payments_rec_id ON customer_receivable_payments (receivable_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cust_rec_payments_idem
+        ON customer_receivable_payments (idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+
+      -- 5. Promoções e Auditoria de Descontos
+      CREATE TABLE IF NOT EXISTS promotions (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        promo_type TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'product',
+        product_id TEXT REFERENCES products(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        category_name TEXT,
+        discount_percent NUMERIC(5, 2),
+        discount_cents INTEGER,
+        promotional_price_cents INTEGER,
+        buy_qty INTEGER,
+        get_qty INTEGER,
+        progressive_tiers_json JSONB,
+        starts_at TIMESTAMPTZ,
+        ends_at TIMESTAMPTZ,
+        usage_limit INTEGER,
+        usage_count INTEGER NOT NULL DEFAULT 0,
+        priority INTEGER NOT NULL DEFAULT 10,
+        combinable BOOLEAN NOT NULL DEFAULT FALSE,
+        incompatible_group TEXT,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_promotions_active ON promotions (active);
+      CREATE INDEX IF NOT EXISTS idx_promotions_product_id ON promotions (product_id);
+      CREATE INDEX IF NOT EXISTS idx_promotions_priority ON promotions (priority);
+
+      CREATE TABLE IF NOT EXISTS sale_applied_discounts (
+        id TEXT PRIMARY KEY,
+        sale_id TEXT NOT NULL REFERENCES sales(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        promotion_id TEXT REFERENCES promotions(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        discount_source TEXT NOT NULL,
+        description TEXT NOT NULL,
+        discount_cents INTEGER NOT NULL,
+        operator_id TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_sale_applied_discounts_nonneg CHECK (discount_cents >= 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sale_applied_discounts_sale_id ON sale_applied_discounts (sale_id);
+
+      -- 6. Kits, Combos e Produtos Compostos
+      CREATE TABLE IF NOT EXISTS product_kit_items (
+        id TEXT PRIMARY KEY,
+        kit_product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        component_product_id TEXT NOT NULL REFERENCES products(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        qty INTEGER NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_kit_items_qty_pos CHECK (qty > 0),
+        CONSTRAINT chk_kit_items_no_self CHECK (kit_product_id <> component_product_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_kit_items_kit_id ON product_kit_items (kit_product_id);
+      CREATE INDEX IF NOT EXISTS idx_kit_items_component_id ON product_kit_items (component_product_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_kit_items_unique_pair ON product_kit_items (kit_product_id, component_product_id);
+
+      CREATE TABLE IF NOT EXISTS sale_item_kit_components (
+        id TEXT PRIMARY KEY,
+        sale_item_id TEXT NOT NULL REFERENCES sale_items(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        kit_product_id TEXT,
+        component_product_id TEXT REFERENCES products(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        component_name TEXT NOT NULL,
+        qty_per_kit INTEGER NOT NULL,
+        total_qty INTEGER NOT NULL,
+        unit_cost_cents INTEGER,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_sale_kit_comp_sale_item_id ON sale_item_kit_components (sale_item_id);
+      CREATE INDEX IF NOT EXISTS idx_sale_kit_comp_component_id ON sale_item_kit_components (component_product_id);
+
+      -- 7. Devoluções, Trocas e Cancelamentos de Vendas
+      CREATE TABLE IF NOT EXISTS sale_returns (
+        id TEXT PRIMARY KEY,
+        sale_id TEXT NOT NULL REFERENCES sales(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        return_type TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        responsible TEXT NOT NULL,
+        operator_id TEXT,
+        refund_method TEXT NOT NULL,
+        total_returned_cents INTEGER NOT NULL,
+        refund_amount_cents INTEGER NOT NULL DEFAULT 0,
+        store_credit_cents INTEGER NOT NULL DEFAULT 0,
+        exchange_sale_id TEXT REFERENCES sales(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        exchange_difference_cents INTEGER NOT NULL DEFAULT 0,
+        cash_session_id TEXT REFERENCES cash_sessions(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        idempotency_key TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_sale_returns_total_nonneg CHECK (total_returned_cents >= 0),
+        CONSTRAINT chk_sale_returns_refund_nonneg CHECK (refund_amount_cents >= 0),
+        CONSTRAINT chk_sale_returns_credit_nonneg CHECK (store_credit_cents >= 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sale_returns_sale_id ON sale_returns (sale_id);
+      CREATE INDEX IF NOT EXISTS idx_sale_returns_created_at ON sale_returns (created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sale_returns_idem
+        ON sale_returns (idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS sale_return_items (
+        id TEXT PRIMARY KEY,
+        return_id TEXT NOT NULL REFERENCES sale_returns(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        sale_item_id TEXT NOT NULL REFERENCES sale_items(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        product_id TEXT REFERENCES products(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        product_name TEXT NOT NULL,
+        qty INTEGER NOT NULL,
+        unit_price_cents INTEGER NOT NULL,
+        line_total_cents INTEGER NOT NULL,
+        restock BOOLEAN NOT NULL DEFAULT TRUE,
+        CONSTRAINT chk_sale_return_items_qty_pos CHECK (qty > 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sale_return_items_return_id ON sale_return_items (return_id);
+      CREATE INDEX IF NOT EXISTS idx_sale_return_items_sale_item_id ON sale_return_items (sale_item_id);
+
+      CREATE TABLE IF NOT EXISTS sale_cancellations (
+        id TEXT PRIMARY KEY,
+        sale_id TEXT NOT NULL REFERENCES sales(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        reason TEXT NOT NULL,
+        operator_id TEXT,
+        operator_name TEXT NOT NULL,
+        refund_method TEXT NOT NULL,
+        refund_amount_cents INTEGER NOT NULL DEFAULT 0,
+        restocked BOOLEAN NOT NULL DEFAULT TRUE,
+        cash_session_id TEXT REFERENCES cash_sessions(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        idempotency_key TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_sale_cancellations_refund_nonneg CHECK (refund_amount_cents >= 0)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sale_cancellations_sale_unique ON sale_cancellations (sale_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sale_cancellations_idem
+        ON sale_cancellations (idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+
+      -- 8. Inventário Físico e Contagem
+      CREATE TABLE IF NOT EXISTS inventory_counts (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'all',
+        category_filter TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        opened_by TEXT NOT NULL,
+        approved_by TEXT,
+        opened_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        approved_at TIMESTAMPTZ,
+        notes TEXT,
+        approve_idempotency_key TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_inventory_counts_status ON inventory_counts (status);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_counts_approve_idem
+        ON inventory_counts (approve_idempotency_key)
+        WHERE approve_idempotency_key IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS inventory_count_items (
+        id TEXT PRIMARY KEY,
+        inventory_count_id TEXT NOT NULL REFERENCES inventory_counts(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        product_name TEXT NOT NULL,
+        product_sku TEXT,
+        snapshot_stock INTEGER NOT NULL,
+        counted_stock INTEGER,
+        concurrent_delta_at_approval INTEGER NOT NULL DEFAULT 0,
+        system_stock_at_approval INTEGER,
+        difference INTEGER,
+        reason TEXT,
+        adjusted BOOLEAN NOT NULL DEFAULT FALSE,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_inv_count_snapshot_nonneg CHECK (snapshot_stock >= 0),
+        CONSTRAINT chk_inv_count_counted_nonneg CHECK (counted_stock IS NULL OR counted_stock >= 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_inv_count_items_count_id ON inventory_count_items (inventory_count_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_inv_count_items_unique ON inventory_count_items (inventory_count_id, product_id);
+
+      -- 9. Controle Opcional de Lotes e Validade
+      CREATE TABLE IF NOT EXISTS product_batches (
+        id TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        batch_number TEXT NOT NULL,
+        qty INTEGER NOT NULL DEFAULT 0,
+        initial_qty INTEGER NOT NULL,
+        manufacture_date TEXT,
+        expiry_date TEXT NOT NULL,
+        supplier_id TEXT REFERENCES suppliers(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        purchase_id TEXT REFERENCES purchases(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        notes TEXT,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_product_batches_qty_nonneg CHECK (qty >= 0),
+        CONSTRAINT chk_product_batches_init_pos CHECK (initial_qty > 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_product_batches_product_id ON product_batches (product_id);
+      CREATE INDEX IF NOT EXISTS idx_product_batches_expiry_date ON product_batches (expiry_date);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_product_batches_unique_prod_lot ON product_batches (product_id, batch_number);
+
+      -- 10. Notificações Internas e Auditoria
+      CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        event_key TEXT NOT NULL,
+        category TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'warning',
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        reference_type TEXT,
+        reference_id TEXT,
+        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+        read_at TIMESTAMPTZ,
+        dismissed BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_event_key ON notifications (event_key);
+      CREATE INDEX IF NOT EXISTS idx_notifications_is_read ON notifications (is_read);
+      CREATE INDEX IF NOT EXISTS idx_notifications_category ON notifications (category);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        operator_id TEXT,
+        operator_name TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs (entity_type, entity_id);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs (created_at);
+
+      -- 11. Atualização controlada de proteção de vendas (preservando valores históricos e permitindo status pós-venda apenas via flag transacional)
+      CREATE OR REPLACE FUNCTION pdv_protect_finalized_sales()
+      RETURNS TRIGGER AS $$
+      BEGIN
+        IF current_setting('pdv.allow_restore', true) = 'on' THEN
+          IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+          END IF;
+          RETURN NEW;
+        END IF;
+
+        IF TG_OP = 'DELETE' THEN
+          RAISE EXCEPTION 'Exclusão física de vendas finalizadas não é permitida.';
+        END IF;
+
+        IF TG_OP = 'UPDATE' THEN
+          IF TG_TABLE_NAME = 'sales' AND current_setting('pdv.allow_sale_post_update', true) = 'on' THEN
+            IF NEW.id IS DISTINCT FROM OLD.id
+              OR NEW.sold_at IS DISTINCT FROM OLD.sold_at
+              OR NEW.subtotal_cents IS DISTINCT FROM OLD.subtotal_cents
+              OR NEW.discount_percent IS DISTINCT FROM OLD.discount_percent
+              OR NEW.discount_cents IS DISTINCT FROM OLD.discount_cents
+              OR NEW.total_cents IS DISTINCT FROM OLD.total_cents
+              OR NEW.payment_method IS DISTINCT FROM OLD.payment_method
+              OR NEW.amount_received_cents IS DISTINCT FROM OLD.amount_received_cents
+              OR NEW.change_cents IS DISTINCT FROM OLD.change_cents
+              OR NEW.cash_session_id IS DISTINCT FROM OLD.cash_session_id
+              OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+              RAISE EXCEPTION 'Valores originais de vendas finalizadas não podem ser alterados.';
+            END IF;
+            RETURN NEW;
+          END IF;
+
+          IF TG_TABLE_NAME = 'sale_items' AND current_setting('pdv.allow_sale_post_update', true) = 'on' THEN
+            IF NEW.id IS DISTINCT FROM OLD.id
+              OR NEW.sale_id IS DISTINCT FROM OLD.sale_id
+              OR NEW.product_id IS DISTINCT FROM OLD.product_id
+              OR NEW.product_name IS DISTINCT FROM OLD.product_name
+              OR NEW.qty IS DISTINCT FROM OLD.qty
+              OR NEW.unit_price_cents IS DISTINCT FROM OLD.unit_price_cents
+              OR NEW.unit_cost_cents IS DISTINCT FROM OLD.unit_cost_cents
+              OR NEW.line_total_cents IS DISTINCT FROM OLD.line_total_cents
+              OR NEW.returned_qty < OLD.returned_qty
+              OR NEW.returned_qty > OLD.qty THEN
+              RAISE EXCEPTION 'Itens originais de vendas finalizadas não podem ser alterados.';
+            END IF;
+            RETURN NEW;
+          END IF;
+
+          RAISE EXCEPTION 'Alteração silenciosa de vendas finalizadas não é permitida.';
+        END IF;
+
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS trg_protect_sale_returns ON sale_returns;
+      CREATE TRIGGER trg_protect_sale_returns
+        BEFORE UPDATE OR DELETE ON sale_returns
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_sale_return_items ON sale_return_items;
+      CREATE TRIGGER trg_protect_sale_return_items
+        BEFORE UPDATE OR DELETE ON sale_return_items
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_sale_cancellations ON sale_cancellations;
+      CREATE TRIGGER trg_protect_sale_cancellations
+        BEFORE UPDATE OR DELETE ON sale_cancellations
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_sale_applied_discounts ON sale_applied_discounts;
+      CREATE TRIGGER trg_protect_sale_applied_discounts
+        BEFORE UPDATE OR DELETE ON sale_applied_discounts
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_sale_item_kit_components ON sale_item_kit_components;
+      CREATE TRIGGER trg_protect_sale_item_kit_components
+        BEFORE UPDATE OR DELETE ON sale_item_kit_components
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_customer_credit_ledger ON customer_credit_ledger;
+      CREATE TRIGGER trg_protect_customer_credit_ledger
+        BEFORE UPDATE OR DELETE ON customer_credit_ledger
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_customer_receivable_payments ON customer_receivable_payments;
+      CREATE TRIGGER trg_protect_customer_receivable_payments
+        BEFORE UPDATE OR DELETE ON customer_receivable_payments
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_audit_logs ON audit_logs;
+      CREATE TRIGGER trg_protect_audit_logs
+        BEFORE UPDATE OR DELETE ON audit_logs
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      CREATE OR REPLACE FUNCTION pdv_protect_approved_inventory_counts()
+      RETURNS TRIGGER AS $$
+      BEGIN
+        IF current_setting('pdv.allow_restore', true) = 'on' THEN
+          IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+          END IF;
+          RETURN NEW;
+        END IF;
+
+        IF TG_OP = 'DELETE' AND OLD.status = 'approved' THEN
+          RAISE EXCEPTION 'Inventário já aprovado não pode ser excluído.';
+        END IF;
+
+        IF TG_OP = 'UPDATE' AND OLD.status = 'approved' THEN
+          RAISE EXCEPTION 'Inventário já aprovado é imutável.';
+        END IF;
+
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS trg_protect_inventory_counts ON inventory_counts;
+      CREATE TRIGGER trg_protect_inventory_counts
+        BEFORE UPDATE OR DELETE ON inventory_counts
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_approved_inventory_counts();
+    `,
+  },
+  {
+    version: '0007',
+    name: 'crm_auth_crediario_goals_audit_expansion',
+    upSql: `
+      -- 1. Clientes PF/PJ, Endereço Estruturado, Interações CRM e Histórico de Limite de Crédito
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS person_type TEXT NOT NULL DEFAULT 'pf';
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS trade_name TEXT;
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS birth_date TEXT;
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS address_zip TEXT;
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS address_street TEXT;
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS address_number TEXT;
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS address_complement TEXT;
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS address_neighborhood TEXT;
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS address_city TEXT;
+      ALTER TABLE customers ADD COLUMN IF NOT EXISTS address_state TEXT;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_customers_person_type') THEN
+          ALTER TABLE customers
+            ADD CONSTRAINT chk_customers_person_type CHECK (person_type IN ('pf', 'pj'));
+        END IF;
+      END $$;
+
+      CREATE TABLE IF NOT EXISTS customer_interactions (
+        id TEXT PRIMARY KEY,
+        customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        interaction_type TEXT NOT NULL DEFAULT 'note',
+        summary TEXT NOT NULL,
+        details TEXT,
+        operator_id TEXT,
+        operator_name TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_customer_interactions_cust ON customer_interactions (customer_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS customer_credit_limit_logs (
+        id TEXT PRIMARY KEY,
+        customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        previous_limit_cents INTEGER NOT NULL,
+        new_limit_cents INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        operator_id TEXT,
+        operator_name TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_cust_credit_log_prev CHECK (previous_limit_cents >= 0),
+        CONSTRAINT chk_cust_credit_log_new CHECK (new_limit_cents >= 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_cust_credit_limit_logs_cust ON customer_credit_limit_logs (customer_id, created_at DESC);
+
+      -- 2. Crediário Avançado, Entrada, Misto, Juros/Multa/Desconto, Renegociação e Estorno
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS down_payment_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS down_payment_method TEXT;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS financed_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS credit_interval_days INTEGER NOT NULL DEFAULT 30;
+
+      ALTER TABLE customer_receivables ADD COLUMN IF NOT EXISTS renegotiated_from_id TEXT;
+      ALTER TABLE customer_receivables ADD COLUMN IF NOT EXISTS renegotiated_into_id TEXT;
+
+      ALTER TABLE customer_receivable_payments ADD COLUMN IF NOT EXISTS principal_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE customer_receivable_payments ADD COLUMN IF NOT EXISTS interest_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE customer_receivable_payments ADD COLUMN IF NOT EXISTS fine_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE customer_receivable_payments ADD COLUMN IF NOT EXISTS discount_cents INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE customer_receivable_payments ADD COLUMN IF NOT EXISTS operator_id TEXT;
+      ALTER TABLE customer_receivable_payments ADD COLUMN IF NOT EXISTS operator_name TEXT;
+      UPDATE customer_receivable_payments SET principal_cents = amount_cents WHERE principal_cents = 0;
+
+      CREATE TABLE IF NOT EXISTS receivable_renegotiations (
+        id TEXT PRIMARY KEY,
+        customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        original_receivable_ids_json JSONB NOT NULL,
+        original_remaining_cents INTEGER NOT NULL,
+        discount_cents INTEGER NOT NULL DEFAULT 0,
+        interest_cents INTEGER NOT NULL DEFAULT 0,
+        new_total_cents INTEGER NOT NULL,
+        installments_count INTEGER NOT NULL,
+        first_due_date TEXT NOT NULL,
+        interval_days INTEGER NOT NULL DEFAULT 30,
+        reason TEXT NOT NULL,
+        operator_id TEXT,
+        operator_name TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_rec_reneg_orig_pos CHECK (original_remaining_cents > 0),
+        CONSTRAINT chk_rec_reneg_new_pos CHECK (new_total_cents > 0),
+        CONSTRAINT chk_rec_reneg_inst_pos CHECK (installments_count >= 1)
+      );
+      CREATE INDEX IF NOT EXISTS idx_rec_renegotiations_cust ON receivable_renegotiations (customer_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS customer_receivable_reversals (
+        id TEXT PRIMARY KEY,
+        payment_id TEXT NOT NULL REFERENCES customer_receivable_payments(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        receivable_id TEXT NOT NULL REFERENCES customer_receivables(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        reversed_amount_cents INTEGER NOT NULL,
+        reversed_principal_cents INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        operator_id TEXT,
+        operator_name TEXT NOT NULL,
+        idempotency_key TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_cust_rec_rev_amt_pos CHECK (reversed_amount_cents > 0),
+        CONSTRAINT chk_cust_rec_rev_prin_pos CHECK (reversed_principal_cents > 0)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cust_rec_reversals_payment_unique ON customer_receivable_reversals (payment_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cust_rec_reversals_idem
+        ON customer_receivable_reversals (idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+
+      -- 3. Autenticação Real, Sessões, Lockout e RBAC Granular
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS login TEXT;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS password_hash TEXT;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS failed_login_attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS default_commission_percent NUMERIC(5, 2) NOT NULL DEFAULT 0.00;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_open_close_cash BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_sell BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_change_prices BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_view_costs_margins BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_manage_products BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_adjust_stock BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_manage_customers BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_authorize_credit BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_receive_payments BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_reverse_payments BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_view_financial_reports BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_manage_users BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_view_audit_logs BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_sell_expired_batch BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_manage_goals BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_approve_commissions BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE operators ADD COLUMN IF NOT EXISTS can_send_announcements BOOLEAN NOT NULL DEFAULT FALSE;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_operators_login_unique
+        ON operators (login)
+        WHERE login IS NOT NULL AND login <> '';
+
+      -- Backfill de permissões granulares para operadores existentes por role
+      UPDATE operators
+      SET
+        can_open_close_cash = TRUE,
+        can_sell = TRUE,
+        can_change_prices = TRUE,
+        can_view_costs_margins = TRUE,
+        can_manage_products = TRUE,
+        can_adjust_stock = TRUE,
+        can_manage_customers = TRUE,
+        can_authorize_credit = TRUE,
+        can_receive_payments = TRUE,
+        can_reverse_payments = TRUE,
+        can_view_financial_reports = TRUE,
+        can_manage_users = TRUE,
+        can_view_audit_logs = TRUE,
+        can_sell_expired_batch = TRUE,
+        can_manage_goals = TRUE,
+        can_approve_commissions = TRUE,
+        can_send_announcements = TRUE
+      WHERE role = 'admin';
+
+      UPDATE operators
+      SET
+        can_open_close_cash = TRUE,
+        can_sell = TRUE,
+        can_change_prices = TRUE,
+        can_view_costs_margins = TRUE,
+        can_manage_products = TRUE,
+        can_adjust_stock = TRUE,
+        can_manage_customers = TRUE,
+        can_authorize_credit = TRUE,
+        can_receive_payments = TRUE,
+        can_view_financial_reports = TRUE,
+        can_view_audit_logs = TRUE,
+        can_manage_goals = TRUE,
+        can_approve_commissions = TRUE,
+        can_send_announcements = TRUE
+      WHERE role = 'manager';
+
+      UPDATE operators
+      SET
+        can_open_close_cash = TRUE,
+        can_sell = TRUE,
+        can_manage_customers = TRUE,
+        can_receive_payments = TRUE
+      WHERE role = 'cashier';
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        id TEXT PRIMARY KEY,
+        operator_id TEXT NOT NULL REFERENCES operators(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        token_hash TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        revoked_at TIMESTAMPTZ,
+        user_agent TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_sessions_token_hash ON auth_sessions (token_hash);
+      CREATE INDEX IF NOT EXISTS idx_auth_sessions_operator_id ON auth_sessions (operator_id);
+
+      -- 4. Trilha de Auditoria Expandida
+      ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS module TEXT NOT NULL DEFAULT 'general';
+      ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS previous_values_json JSONB;
+      ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS new_values_json JSONB;
+      ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reason TEXT;
+      ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS outcome TEXT NOT NULL DEFAULT 'success';
+      ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS technical_context JSONB;
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_module_action ON audit_logs (module, action, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_operator ON audit_logs (operator_id, created_at DESC);
+
+      -- 5. Metas e Comissões
+      CREATE TABLE IF NOT EXISTS sales_goals (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        goal_type TEXT NOT NULL DEFAULT 'store',
+        operator_id TEXT REFERENCES operators(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        category_name TEXT,
+        period_type TEXT NOT NULL DEFAULT 'monthly',
+        starts_at TEXT NOT NULL,
+        ends_at TEXT NOT NULL,
+        target_cents INTEGER NOT NULL,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_sales_goals_target_pos CHECK (target_cents > 0),
+        CONSTRAINT chk_sales_goals_type CHECK (goal_type IN ('store', 'operator', 'category'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_sales_goals_active_dates ON sales_goals (active, starts_at, ends_at);
+
+      CREATE TABLE IF NOT EXISTS commission_rules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'global',
+        operator_id TEXT REFERENCES operators(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        category_name TEXT,
+        product_id TEXT REFERENCES products(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        rate_percent NUMERIC(5, 2) NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 10,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_commission_rules_scope CHECK (scope IN ('global', 'operator', 'category', 'product')),
+        CONSTRAINT chk_commission_rules_rate CHECK (rate_percent >= 0 AND rate_percent <= 100)
+      );
+      CREATE INDEX IF NOT EXISTS idx_commission_rules_active ON commission_rules (active, priority);
+
+      CREATE TABLE IF NOT EXISTS sales_commissions (
+        id TEXT PRIMARY KEY,
+        sale_id TEXT NOT NULL REFERENCES sales(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        operator_id TEXT NOT NULL REFERENCES operators(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        operator_name TEXT NOT NULL,
+        rule_id TEXT REFERENCES commission_rules(id) ON DELETE SET NULL ON UPDATE CASCADE,
+        rate_percent NUMERIC(5, 2) NOT NULL,
+        sale_net_cents INTEGER NOT NULL,
+        commission_cents INTEGER NOT NULL,
+        reversed_cents INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        approved_by TEXT,
+        approved_at TIMESTAMPTZ,
+        paid_at TIMESTAMPTZ,
+        financial_entry_id TEXT,
+        note TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_sales_commissions_net_nonneg CHECK (sale_net_cents >= 0),
+        CONSTRAINT chk_sales_commissions_amt_nonneg CHECK (commission_cents >= 0),
+        CONSTRAINT chk_sales_commissions_rev_nonneg CHECK (reversed_cents >= 0),
+        CONSTRAINT chk_sales_commissions_status CHECK (status IN ('pending', 'approved', 'paid', 'cancelled'))
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_commissions_sale_op_unique ON sales_commissions (sale_id, operator_id);
+      CREATE INDEX IF NOT EXISTS idx_sales_commissions_operator ON sales_commissions (operator_id, status);
+
+      -- 6. Promoções Avançadas, Combos, Inventário (Recontagens), Lotes e Pós-Venda/Notificações
+      ALTER TABLE promotions ADD COLUMN IF NOT EXISTS valid_days_json JSONB;
+      ALTER TABLE promotions ADD COLUMN IF NOT EXISTS valid_start_time TEXT;
+      ALTER TABLE promotions ADD COLUMN IF NOT EXISTS valid_end_time TEXT;
+      ALTER TABLE promotions ADD COLUMN IF NOT EXISTS min_qty INTEGER;
+      ALTER TABLE promotions ADD COLUMN IF NOT EXISTS min_order_cents INTEGER;
+      ALTER TABLE promotions ADD COLUMN IF NOT EXISTS limit_per_customer INTEGER;
+      ALTER TABLE promotions ADD COLUMN IF NOT EXISTS allow_manual_combine BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE promotions ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+
+      ALTER TABLE products ADD COLUMN IF NOT EXISTS image_data_url TEXT;
+      ALTER TABLE products ADD COLUMN IF NOT EXISTS combo_valid_from TEXT;
+      ALTER TABLE products ADD COLUMN IF NOT EXISTS combo_valid_to TEXT;
+
+      ALTER TABLE inventory_count_items ADD COLUMN IF NOT EXISTS recounts_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+      ALTER TABLE product_batches ADD COLUMN IF NOT EXISTS unit_cost_cents INTEGER;
+
+      CREATE TABLE IF NOT EXISTS batch_movements (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL REFERENCES product_batches(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+        movement_type TEXT NOT NULL,
+        qty_delta INTEGER NOT NULL,
+        previous_qty INTEGER NOT NULL,
+        new_qty INTEGER NOT NULL,
+        reference_type TEXT,
+        reference_id TEXT,
+        operator_id TEXT,
+        operator_name TEXT,
+        reason TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_batch_movements_prev CHECK (previous_qty >= 0),
+        CONSTRAINT chk_batch_movements_new CHECK (new_qty >= 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_batch_movements_batch_id ON batch_movements (batch_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_batch_movements_product_id ON batch_movements (product_id, created_at DESC);
+
+      ALTER TABLE sale_return_items ADD COLUMN IF NOT EXISTS destination TEXT NOT NULL DEFAULT 'restock';
+
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS target_operator_id TEXT;
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS target_role TEXT;
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_manual BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS created_by TEXT;
+      CREATE INDEX IF NOT EXISTS idx_notifications_target_op ON notifications (target_operator_id);
+      CREATE INDEX IF NOT EXISTS idx_notifications_target_role ON notifications (target_role);
+
+      -- 7. Atualizar função de proteção de vendas finalizadas e aplicar triggers de imutabilidade aos novos livros-razão
+      CREATE OR REPLACE FUNCTION pdv_protect_finalized_sales()
+      RETURNS TRIGGER AS $$
+      BEGIN
+        IF current_setting('pdv.allow_restore', true) = 'on' THEN
+          IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+          END IF;
+          RETURN NEW;
+        END IF;
+
+        IF TG_OP = 'DELETE' THEN
+          RAISE EXCEPTION 'Exclusão física de vendas finalizadas não é permitida.';
+        END IF;
+
+        IF TG_OP = 'UPDATE' THEN
+          IF TG_TABLE_NAME = 'sales' AND current_setting('pdv.allow_sale_post_update', true) = 'on' THEN
+            IF NEW.id IS DISTINCT FROM OLD.id
+              OR NEW.sold_at IS DISTINCT FROM OLD.sold_at
+              OR NEW.subtotal_cents IS DISTINCT FROM OLD.subtotal_cents
+              OR NEW.discount_percent IS DISTINCT FROM OLD.discount_percent
+              OR NEW.discount_cents IS DISTINCT FROM OLD.discount_cents
+              OR NEW.total_cents IS DISTINCT FROM OLD.total_cents
+              OR NEW.payment_method IS DISTINCT FROM OLD.payment_method
+              OR NEW.amount_received_cents IS DISTINCT FROM OLD.amount_received_cents
+              OR NEW.change_cents IS DISTINCT FROM OLD.change_cents
+              OR NEW.down_payment_cents IS DISTINCT FROM OLD.down_payment_cents
+              OR NEW.down_payment_method IS DISTINCT FROM OLD.down_payment_method
+              OR NEW.financed_cents IS DISTINCT FROM OLD.financed_cents
+              OR NEW.credit_interval_days IS DISTINCT FROM OLD.credit_interval_days
+              OR NEW.cash_session_id IS DISTINCT FROM OLD.cash_session_id
+              OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+              RAISE EXCEPTION 'Valores originais de vendas finalizadas não podem ser alterados.';
+            END IF;
+            RETURN NEW;
+          END IF;
+
+          IF TG_TABLE_NAME = 'sale_items' AND current_setting('pdv.allow_sale_post_update', true) = 'on' THEN
+            IF NEW.id IS DISTINCT FROM OLD.id
+              OR NEW.sale_id IS DISTINCT FROM OLD.sale_id
+              OR NEW.product_id IS DISTINCT FROM OLD.product_id
+              OR NEW.product_name IS DISTINCT FROM OLD.product_name
+              OR NEW.qty IS DISTINCT FROM OLD.qty
+              OR NEW.unit_price_cents IS DISTINCT FROM OLD.unit_price_cents
+              OR NEW.unit_cost_cents IS DISTINCT FROM OLD.unit_cost_cents
+              OR NEW.line_total_cents IS DISTINCT FROM OLD.line_total_cents
+              OR NEW.returned_qty < OLD.returned_qty
+              OR NEW.returned_qty > OLD.qty THEN
+              RAISE EXCEPTION 'Itens originais de vendas finalizadas não podem ser alterados.';
+            END IF;
+            RETURN NEW;
+          END IF;
+
+          RAISE EXCEPTION 'Alteração silenciosa de vendas finalizadas não é permitida.';
+        END IF;
+
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS trg_protect_customer_credit_limit_logs ON customer_credit_limit_logs;
+      CREATE TRIGGER trg_protect_customer_credit_limit_logs
+        BEFORE UPDATE OR DELETE ON customer_credit_limit_logs
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_receivable_renegotiations ON receivable_renegotiations;
+      CREATE TRIGGER trg_protect_receivable_renegotiations
+        BEFORE UPDATE OR DELETE ON receivable_renegotiations
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_customer_receivable_reversals ON customer_receivable_reversals;
+      CREATE TRIGGER trg_protect_customer_receivable_reversals
+        BEFORE UPDATE OR DELETE ON customer_receivable_reversals
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+
+      DROP TRIGGER IF EXISTS trg_protect_batch_movements ON batch_movements;
+      CREATE TRIGGER trg_protect_batch_movements
+        BEFORE UPDATE OR DELETE ON batch_movements
+        FOR EACH ROW
+        EXECUTE FUNCTION pdv_protect_immutable_ledger();
+    `,
+  },
 ];
 
 export async function runMigrations(client: PGlite): Promise<string[]> {

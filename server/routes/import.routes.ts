@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { resolveEffectiveActor } from '../middleware/auth';
 import {
   getLegacyImportStatus,
   importLegacyLocalStorage,
@@ -20,6 +21,7 @@ export function createImportRouter(ctx: DatabaseContext): Router {
 
   router.post('/localstorage', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageSettings');
       const parsed = legacyImportSchema.parse(req.body);
       const status = await importLegacyLocalStorage(ctx, parsed);
       res.status(201).json(status);

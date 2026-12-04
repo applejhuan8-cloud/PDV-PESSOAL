@@ -1,18 +1,29 @@
 import { useMemo, useState } from 'react';
 import type {
+  CommercialSettings,
   InventorySummary,
   ManualStockMovementType,
+  Operator,
   Product,
   StockMovement,
   StockStatus,
 } from '../types';
 import { formatBRL, formatDateTime, getLocalDateString } from '../utils/formatters';
+import { BatchesPanel } from './BatchesPanel';
+import { CsvPanel } from './CsvPanel';
+import { PrintableDocument } from './DocumentPrintView';
+import { InventoryCountsPanel } from './InventoryCountsPanel';
+import { LabelsPanel } from './LabelsPanel';
+import { PromotionsPanel } from './PromotionsPanel';
 
 interface ProductsInventoryViewProps {
   products: Product[];
   summary: InventorySummary;
   movements: StockMovement[];
   isLoading: boolean;
+  activeOperatorName: string;
+  activeOperator?: Operator | null;
+  commercialSettings?: CommercialSettings | null;
   onOpenNewProduct: () => void;
   onEditProduct: (product: Product) => void;
   onOpenMovementModal: (
@@ -23,11 +34,15 @@ interface ProductsInventoryViewProps {
   onOpenHistoryModal: (product: Product) => void;
   onToggleProductActive: (product: Product) => Promise<void>;
   onHardDeleteProduct: (product: Product) => Promise<void>;
+  onDataChanged: () => Promise<void>;
+  onPrintDocument: (doc: PrintableDocument) => void;
+  onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
 const MOVEMENT_TYPE_LABELS: Record<string, string> = {
   initial: 'Estoque Inicial',
   sale: 'Venda PDV',
+  sale_return: 'Devolução de Venda',
   entry: 'Entrada Manual',
   exit: 'Saída Manual',
   adjustment_in: 'Ajuste Positivo',
@@ -45,19 +60,37 @@ const STOCK_STATUS_LABELS: Record<StockStatus, string> = {
   out: 'Esgotado',
 };
 
+type InventorySubTab =
+  | 'catalog'
+  | 'movements'
+  | 'promotions'
+  | 'inventory_counts'
+  | 'batches'
+  | 'labels'
+  | 'csv';
+
 export function ProductsInventoryView({
   products,
   summary,
   movements,
   isLoading,
+  activeOperatorName,
+  activeOperator = null,
+  commercialSettings,
   onOpenNewProduct,
   onEditProduct,
   onOpenMovementModal,
   onOpenHistoryModal,
   onToggleProductActive,
   onHardDeleteProduct,
+  onDataChanged,
+  onPrintDocument,
+  onNotify,
 }: ProductsInventoryViewProps) {
-  const [subTab, setSubTab] = useState<'catalog' | 'movements'>('catalog');
+  const canViewCostsMargins = activeOperator ? activeOperator.canViewCostsMargins : true;
+  const canManageProducts = activeOperator ? activeOperator.canManageProducts : true;
+  const canAdjustStock = activeOperator ? activeOperator.canAdjustStock : true;
+  const [subTab, setSubTab] = useState<InventorySubTab>('catalog');
 
   // Catalog filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -129,31 +162,35 @@ export function ProductsInventoryView({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Produtos e Estoque
+            Produtos, Estoque e Promoções
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Catálogo completo, custos, margens, alertas de reposição e histórico auditável de movimentações
+            Catálogo, kits/combos, promoções, inventário físico, lotes/validade, etiquetas e importação CSV
           </p>
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => onOpenMovementModal(null, 'entry', null)}
-            className="px-3.5 py-2 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap"
-          >
-            <i className="fa-solid fa-arrows-up-down text-xs" aria-hidden="true" />
-            <span>Movimentar Estoque</span>
-          </button>
+          {canAdjustStock && (
+            <button
+              type="button"
+              onClick={() => onOpenMovementModal(null, 'entry', null)}
+              className="px-3.5 py-2 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap"
+            >
+              <i className="fa-solid fa-arrows-up-down text-xs" aria-hidden="true" />
+              <span>Movimentar Estoque</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={onOpenNewProduct}
-            className="px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap"
-          >
-            <i className="fa-solid fa-plus text-xs" aria-hidden="true" />
-            <span>Novo Produto</span>
-          </button>
+          {canManageProducts && (
+            <button
+              type="button"
+              onClick={onOpenNewProduct}
+              className="px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-[#10B981] hover:bg-emerald-600 text-white transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap"
+            >
+              <i className="fa-solid fa-plus text-xs" aria-hidden="true" />
+              <span>Novo Produto</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -178,17 +215,21 @@ export function ProductsInventoryView({
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Valor em Estoque (Custo)
+              {canViewCostsMargins ? 'Valor em Estoque (Custo)' : 'Valor em Estoque (Venda)'}
             </span>
             <i className="fa-solid fa-coins text-xs text-[#10B981]" aria-hidden="true" />
           </div>
           <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {formatBRL(summary.estimatedInventoryCost)}
+            {canViewCostsMargins
+              ? formatBRL(summary.estimatedInventoryCost)
+              : formatBRL(summary.estimatedInventorySale)}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {summary.unknownCostProductsCount > 0
-              ? `${summary.knownCostProductsCount} de ${summary.activeProducts} ativos com custo informado`
-              : `Valor de venda est.: ${formatBRL(summary.estimatedInventorySale)}`}
+            {canViewCostsMargins
+              ? summary.unknownCostProductsCount > 0
+                ? `${summary.knownCostProductsCount} de ${summary.activeProducts} ativos com custo informado`
+                : `Valor de venda est.: ${formatBRL(summary.estimatedInventorySale)}`
+              : 'Visualização de custos restrita ao perfil'}
           </p>
         </div>
 
@@ -253,31 +294,31 @@ export function ProductsInventoryView({
 
       {/* Sub-Tabs Container */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        <div className="px-5 pt-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 flex-wrap">
-          <div className="flex items-center gap-6">
+        <div className="px-5 pt-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-5 overflow-x-auto">
+          {(
+            [
+              { id: 'catalog', label: `Catálogo (${filteredProducts.length})` },
+              { id: 'movements', label: `Movimentações (${filteredMovements.length})` },
+              { id: 'promotions', label: 'Promoções' },
+              { id: 'inventory_counts', label: 'Inventário Físico' },
+              { id: 'batches', label: 'Lotes e Validade' },
+              { id: 'labels', label: 'Etiquetas' },
+              { id: 'csv', label: 'CSV' },
+            ] as const
+          ).map((t) => (
             <button
+              key={t.id}
               type="button"
-              onClick={() => setSubTab('catalog')}
-              className={`pb-3 text-sm font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
-                subTab === 'catalog'
+              onClick={() => setSubTab(t.id)}
+              className={`pb-3 text-sm font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                subTab === t.id
                   ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
                   : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              Catálogo de Produtos ({filteredProducts.length})
+              {t.label}
             </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('movements')}
-              className={`pb-3 text-sm font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
-                subTab === 'movements'
-                  ? 'border-[#10B981] text-slate-900 dark:text-slate-100'
-                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Movimentações de Estoque ({filteredMovements.length})
-            </button>
-          </div>
+          ))}
         </div>
 
         {subTab === 'catalog' ? (
@@ -358,9 +399,9 @@ export function ProductsInventoryView({
                       <th className="py-3 px-4">Produto</th>
                       <th className="py-3 px-4">SKU / Barras</th>
                       <th className="py-3 px-4">Categoria</th>
-                      <th className="py-3 px-4 text-right">Custo</th>
+                      {canViewCostsMargins && <th className="py-3 px-4 text-right">Custo</th>}
                       <th className="py-3 px-4 text-right">Venda</th>
-                      <th className="py-3 px-4 text-right">Margem / Lucro</th>
+                      {canViewCostsMargins && <th className="py-3 px-4 text-right">Margem / Lucro</th>}
                       <th className="py-3 px-4 text-right">Estoque / Mín.</th>
                       <th className="py-3 px-4">Status</th>
                       <th className="py-3 px-4 text-right">Ações</th>
@@ -384,18 +425,44 @@ export function ProductsInventoryView({
                             isInactive ? 'opacity-65' : ''
                           }`}
                         >
-                          <td className="py-3 px-4 max-w-[240px]">
-                            <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                              {product.name}
-                            </div>
-                            {product.description && (
-                              <div
-                                className="text-xs text-slate-500 dark:text-slate-400 truncate"
-                                title={product.description}
-                              >
-                                {product.description}
+                          <td className="py-3 px-4 max-w-[260px]">
+                            <div className="flex items-center gap-2.5">
+                              {product.imageDataUrl && (
+                                <img
+                                  src={product.imageDataUrl}
+                                  alt={product.name}
+                                  className="h-9 w-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                                  {product.name}
+                                  {product.isKit && (
+                                    <span className="ml-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                      [Kit]
+                                    </span>
+                                  )}
+                                  {product.comboExpired && (
+                                    <span className="ml-1.5 text-[11px] font-semibold text-[#EF4444]">
+                                      [Combo Expirado]
+                                    </span>
+                                  )}
+                                  {product.trackBatches && (
+                                    <span className="ml-1.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                                      [Lote]
+                                    </span>
+                                  )}
+                                </div>
+                                {product.description && (
+                                  <div
+                                    className="text-xs text-slate-500 dark:text-slate-400 truncate"
+                                    title={product.description}
+                                  >
+                                    {product.description}
+                                  </div>
+                                )}
                               </div>
-                            )}
+                            </div>
                           </td>
 
                           <td className="py-3 px-4 font-mono text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
@@ -410,39 +477,43 @@ export function ProductsInventoryView({
                             <span className="text-xs text-slate-400 ml-1.5">({product.unit || 'un'})</span>
                           </td>
 
-                          <td className="py-3 px-4 text-right tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                            {product.costPrice !== null && product.costPrice !== undefined
-                              ? formatBRL(product.costPrice)
-                              : '—'}
-                          </td>
+                          {canViewCostsMargins && (
+                            <td className="py-3 px-4 text-right tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                              {product.costPrice !== null && product.costPrice !== undefined
+                                ? formatBRL(product.costPrice)
+                                : '—'}
+                            </td>
+                          )}
 
                           <td className="py-3 px-4 text-right tabular-nums font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
                             {formatBRL(product.price)}
                           </td>
 
-                          <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
-                            {product.profitMarginPercent !== null &&
-                            product.profitMarginPercent !== undefined &&
-                            product.grossProfitPerUnit !== null &&
-                            product.grossProfitPerUnit !== undefined ? (
-                              <div>
-                                <div
-                                  className={`font-semibold text-xs ${
-                                    product.grossProfitPerUnit < 0
-                                      ? 'text-[#EF4444]'
-                                      : 'text-[#10B981]'
-                                  }`}
-                                >
-                                  {product.profitMarginPercent.toFixed(1)}%
+                          {canViewCostsMargins && (
+                            <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
+                              {product.profitMarginPercent !== null &&
+                              product.profitMarginPercent !== undefined &&
+                              product.grossProfitPerUnit !== null &&
+                              product.grossProfitPerUnit !== undefined ? (
+                                <div>
+                                  <div
+                                    className={`font-semibold text-xs ${
+                                      product.grossProfitPerUnit < 0
+                                        ? 'text-[#EF4444]'
+                                        : 'text-[#10B981]'
+                                    }`}
+                                  >
+                                    {product.profitMarginPercent.toFixed(1)}%
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    {formatBRL(product.grossProfitPerUnit)}/un.
+                                  </div>
                                 </div>
-                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                  {formatBRL(product.grossProfitPerUnit)}/un.
-                                </div>
-                              </div>
-                            ) : (
-                              <span className="text-xs text-slate-400">—</span>
-                            )}
-                          </td>
+                              ) : (
+                                <span className="text-xs text-slate-400">—</span>
+                              )}
+                            </td>
+                          )}
 
                           <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
                             <div
@@ -496,15 +567,17 @@ export function ProductsInventoryView({
                               </div>
                             ) : (
                               <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenMovementModal(product.id, 'entry', null)}
-                                  title="Movimentar estoque"
-                                  aria-label={`Movimentar estoque de ${product.name}`}
-                                  className="h-8 w-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-[#10B981] dark:text-slate-400 dark:hover:text-[#10B981] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                                >
-                                  <i className="fa-solid fa-arrows-up-down text-xs" aria-hidden="true" />
-                                </button>
+                                {canAdjustStock && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenMovementModal(product.id, 'entry', null)}
+                                    title="Movimentar estoque"
+                                    aria-label={`Movimentar estoque de ${product.name}`}
+                                    className="h-8 w-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-[#10B981] dark:text-slate-400 dark:hover:text-[#10B981] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                                  >
+                                    <i className="fa-solid fa-arrows-up-down text-xs" aria-hidden="true" />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => onOpenHistoryModal(product)}
@@ -514,44 +587,48 @@ export function ProductsInventoryView({
                                 >
                                   <i className="fa-solid fa-clock-rotate-left text-xs" aria-hidden="true" />
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onEditProduct(product)}
-                                  title="Editar produto"
-                                  aria-label={`Editar ${product.name}`}
-                                  className="h-8 w-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                                >
-                                  <i className="fa-solid fa-pen-to-square text-xs" aria-hidden="true" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void onToggleProductActive(product)}
-                                  title={isInactive ? 'Reativar produto' : 'Inativar produto'}
-                                  aria-label={
-                                    isInactive
-                                      ? `Reativar ${product.name}`
-                                      : `Inativar ${product.name}`
-                                  }
-                                  className={`h-8 w-8 inline-flex items-center justify-center rounded-md transition-colors cursor-pointer ${
-                                    isInactive
-                                      ? 'text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
-                                      : 'text-slate-500 hover:text-amber-600 dark:text-slate-400 hover:bg-amber-50 dark:hover:bg-amber-950/30'
-                                  }`}
-                                >
-                                  <i
-                                    className={`fa-solid ${isInactive ? 'fa-toggle-off' : 'fa-toggle-on'} text-sm`}
-                                    aria-hidden="true"
-                                  />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmHardDeleteId(product.id)}
-                                  title="Excluir produto"
-                                  aria-label={`Excluir ${product.name}`}
-                                  className="h-8 w-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-[#EF4444] dark:text-slate-400 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
-                                >
-                                  <i className="fa-solid fa-trash text-xs" aria-hidden="true" />
-                                </button>
+                                {canManageProducts && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => onEditProduct(product)}
+                                      title="Editar produto"
+                                      aria-label={`Editar ${product.name}`}
+                                      className="h-8 w-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                                    >
+                                      <i className="fa-solid fa-pen-to-square text-xs" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void onToggleProductActive(product)}
+                                      title={isInactive ? 'Reativar produto' : 'Inativar produto'}
+                                      aria-label={
+                                        isInactive
+                                          ? `Reativar ${product.name}`
+                                          : `Inativar ${product.name}`
+                                      }
+                                      className={`h-8 w-8 inline-flex items-center justify-center rounded-md transition-colors cursor-pointer ${
+                                        isInactive
+                                          ? 'text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                                          : 'text-slate-500 hover:text-amber-600 dark:text-slate-400 hover:bg-amber-50 dark:hover:bg-amber-950/30'
+                                      }`}
+                                    >
+                                      <i
+                                        className={`fa-solid ${isInactive ? 'fa-toggle-off' : 'fa-toggle-on'} text-sm`}
+                                        aria-hidden="true"
+                                      />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmHardDeleteId(product.id)}
+                                      title="Excluir produto"
+                                      aria-label={`Excluir ${product.name}`}
+                                      className="h-8 w-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-[#EF4444] dark:text-slate-400 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                                    >
+                                      <i className="fa-solid fa-trash text-xs" aria-hidden="true" />
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             )}
                           </td>
@@ -563,9 +640,9 @@ export function ProductsInventoryView({
               </div>
             )}
           </div>
-        ) : (
+        ) : subTab === 'movements' ? (
           <div className="p-5 space-y-4">
-            {/* Movements Filters */}
+            {/* Movements Filters + Print */}
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
               <div className="sm:col-span-4">
                 <label
@@ -643,7 +720,7 @@ export function ProductsInventoryView({
                 />
               </div>
 
-              <div className="sm:col-span-1">
+              <div className="sm:col-span-1 flex gap-1.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -652,11 +729,30 @@ export function ProductsInventoryView({
                     setMovStartDate('');
                     setMovEndDate('');
                   }}
-                  className="w-full px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                  className="w-full px-2.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 >
                   Limpar
                 </button>
               </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={filteredMovements.length === 0}
+                onClick={() =>
+                  onPrintDocument({
+                    type: 'stock_movements_report',
+                    format: 'a4',
+                    movements: filteredMovements,
+                    subtitle: `${filteredMovements.length} movimentações filtradas`,
+                  })
+                }
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-[#10B981] hover:text-[#10B981] disabled:opacity-45 cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <i className="fa-solid fa-print text-xs" aria-hidden="true" />
+                <span>Imprimir Movimentações (A4)</span>
+              </button>
             </div>
 
             {filteredMovements.length === 0 ? (
@@ -724,15 +820,17 @@ export function ProductsInventoryView({
                           )}
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenMovementModal(mov.productId, 'correction', mov)
-                            }
-                            className="px-2.5 py-1 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#10B981] hover:text-[#10B981] transition-colors cursor-pointer"
-                          >
-                            Corrigir
-                          </button>
+                          {canAdjustStock && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenMovementModal(mov.productId, 'correction', mov)
+                              }
+                              className="px-2.5 py-1 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#10B981] hover:text-[#10B981] transition-colors cursor-pointer"
+                            >
+                              Corrigir
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -741,6 +839,29 @@ export function ProductsInventoryView({
               </div>
             )}
           </div>
+        ) : subTab === 'promotions' ? (
+          <PromotionsPanel products={products} activeOperator={activeOperator} onNotify={onNotify} />
+        ) : subTab === 'inventory_counts' ? (
+          <InventoryCountsPanel
+            products={products}
+            activeOperatorName={activeOperatorName}
+            activeOperator={activeOperator}
+            onInventoryUpdated={onDataChanged}
+            onPrintDocument={onPrintDocument}
+            onNotify={onNotify}
+          />
+        ) : subTab === 'batches' ? (
+          <BatchesPanel products={products} activeOperator={activeOperator} onNotify={onNotify} />
+        ) : subTab === 'labels' ? (
+          <LabelsPanel
+            products={products}
+            storeName={commercialSettings?.storeName ?? 'PDV Pessoal'}
+            defaultPrintFormat={commercialSettings?.defaultPrintFormat ?? '80mm'}
+            onPrintDocument={onPrintDocument}
+            onNotify={onNotify}
+          />
+        ) : (
+          <CsvPanel onDataChanged={onDataChanged} onNotify={onNotify} />
         )}
       </div>
     </div>

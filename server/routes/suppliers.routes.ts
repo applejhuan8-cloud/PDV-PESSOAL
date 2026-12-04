@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { resolveEffectiveActor } from '../middleware/auth';
 import {
   archiveOrDeleteSupplier,
   createSupplier,
@@ -42,6 +43,7 @@ export function createSuppliersRouter(ctx: DatabaseContext): Router {
   router.post('/', async (req, res, next) => {
     try {
       const parsed = supplierCreateSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
       const supplier = await createSupplier(ctx, parsed);
       res.status(201).json({ supplier });
     } catch (err) {
@@ -52,6 +54,7 @@ export function createSuppliersRouter(ctx: DatabaseContext): Router {
   router.put('/:id', async (req, res, next) => {
     try {
       const parsed = supplierUpdateSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
       const supplier = await updateSupplier(ctx, req.params.id, parsed);
       res.json({ supplier });
     } catch (err) {
@@ -62,6 +65,7 @@ export function createSuppliersRouter(ctx: DatabaseContext): Router {
   router.patch('/:id', async (req, res, next) => {
     try {
       const parsed = supplierUpdateSchema.parse(req.body);
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
       const supplier = await updateSupplier(ctx, req.params.id, parsed);
       res.json({ supplier });
     } catch (err) {
@@ -71,6 +75,7 @@ export function createSuppliersRouter(ctx: DatabaseContext): Router {
 
   router.delete('/:id', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
       const hard = req.query.hard === 'true';
       const result = await archiveOrDeleteSupplier(ctx, req.params.id, { hard });
       res.json(result);

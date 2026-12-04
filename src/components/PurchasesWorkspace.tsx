@@ -1348,6 +1348,7 @@ export function PurchasesWorkspace({
       <ReceivePurchaseModal
         isOpen={Boolean(receivePurchaseTarget)}
         purchase={receivePurchaseTarget}
+        products={products}
         onClose={() => setReceivePurchaseTarget(null)}
         onReceived={handleDataAndInventoryUpdated}
         onNotify={onNotify}

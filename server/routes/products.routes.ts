@@ -1,8 +1,10 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { resolveEffectiveActor } from '../middleware/auth';
 import {
   archiveOrDeleteProduct,
   createProduct,
+  generateUniqueBarcode,
   getInventorySummary,
   getProductById,
   listPriceHistory,
@@ -37,6 +39,9 @@ export function createProductsRouter(ctx: DatabaseContext): Router {
         stockStatusParam === 'out'
           ? stockStatusParam
           : undefined;
+      const isKitParam = req.query.isKit;
+      const isKit =
+        isKitParam === 'true' ? true : isKitParam === 'false' ? false : undefined;
 
       const rows = await listProducts(ctx, {
         includeInactive,
@@ -44,6 +49,7 @@ export function createProductsRouter(ctx: DatabaseContext): Router {
         search,
         category,
         stockStatus,
+        isKit,
       });
       res.json({ products: rows });
     } catch (err) {
@@ -55,6 +61,16 @@ export function createProductsRouter(ctx: DatabaseContext): Router {
     try {
       const summary = await getInventorySummary(ctx);
       res.json({ summary });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/generate-barcode', async (req, res, next) => {
+    try {
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
+      const generated = await generateUniqueBarcode(ctx);
+      res.json(generated);
     } catch (err) {
       next(err);
     }
@@ -89,6 +105,7 @@ export function createProductsRouter(ctx: DatabaseContext): Router {
 
   router.post('/', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
       const parsed = productCreateSchema.parse(req.body);
       const product = await createProduct(ctx, parsed);
       res.status(201).json({ product });
@@ -97,29 +114,35 @@ export function createProductsRouter(ctx: DatabaseContext): Router {
     }
   });
 
-  router.put('/:id', async (req, res, next) => {
+  const handleProductUpdate = async (req: Parameters<Router['put']>[1] extends (...args: infer A) => unknown ? A[0] : never, res: Parameters<Router['put']>[1] extends (...args: infer A) => unknown ? A[1] : never, next: Parameters<Router['put']>[1] extends (...args: infer A) => unknown ? A[2] : never) => {
     try {
       const parsed = productUpdateSchema.parse(req.body);
+      const keys = Object.keys(parsed);
+      const onlyPriceFields = keys.every(
+        (k) => k === 'salePriceCents' || k === 'costPriceCents' || k === 'priceReason'
+      );
+      if (onlyPriceFields) {
+        const actor = await resolveEffectiveActor(ctx, req);
+        if (actor && !actor.canManageProducts && !actor.canChangePrices) {
+          await resolveEffectiveActor(ctx, req, 'canChangePrices');
+        }
+      } else {
+        await resolveEffectiveActor(ctx, req, 'canManageProducts');
+      }
       const product = await updateProduct(ctx, req.params.id, parsed);
       res.json({ product });
     } catch (err) {
       next(err);
     }
-  });
+  };
 
-  router.patch('/:id', async (req, res, next) => {
-    try {
-      const parsed = productUpdateSchema.parse(req.body);
-      const product = await updateProduct(ctx, req.params.id, parsed);
-      res.json({ product });
-    } catch (err) {
-      next(err);
-    }
-  });
+  router.put('/:id', handleProductUpdate);
+  router.patch('/:id', handleProductUpdate);
 
   // Soft-archive by default; if ?hard=true, blocks physical deletion if history exists
   router.delete('/:id', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
       const hard = req.query.hard === 'true';
       const result = await archiveOrDeleteProduct(ctx, req.params.id, { hard });
       res.json(result);

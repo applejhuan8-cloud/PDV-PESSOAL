@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { DatabaseContext } from '../db';
+import { resolveEffectiveActor } from '../middleware/auth';
 import {
   createCategory,
   listCategories,
@@ -25,6 +26,7 @@ export function createCategoriesRouter(ctx: DatabaseContext): Router {
 
   router.post('/', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
       const parsed = categoryCreateSchema.parse(req.body);
       const created = await createCategory(ctx, parsed);
       res.status(201).json({ category: created });
@@ -35,6 +37,7 @@ export function createCategoriesRouter(ctx: DatabaseContext): Router {
 
   router.patch('/:id', async (req, res, next) => {
     try {
+      await resolveEffectiveActor(ctx, req, 'canManageProducts');
       const parsed = categoryUpdateSchema.parse(req.body);
       const updated = await updateCategory(ctx, req.params.id, parsed);
       res.json({ category: updated });
